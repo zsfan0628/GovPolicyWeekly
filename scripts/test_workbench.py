@@ -109,6 +109,27 @@ def run_checks(app, window, backend, sources, source_filter, root, warnings, *, 
     def click(name):
         item = find(name)
         assert item.isVisible() and item.isEnabled(), f"{name} is not actionable"
+        # Opening a report reparents the action bar. Its old position can
+        # survive until the next Qt Quick polish pass on Windows.
+        previous = None
+
+        def settled():
+            nonlocal previous
+            center = item.mapToScene(item.boundingRect().center()).toPoint()
+            stable = previous == center and item.width() > 0 and item.height() > 0
+            previous = center
+            return stable
+
+        wait_for(settled, "layout: " + name)
+        view = find("reviewReader").property("contentItem")
+        if view.isAncestorOf(item):
+            y = item.mapToItem(view, item.boundingRect().center()).y()
+            if not 0 <= y < view.height():
+                maximum = max(0, view.property("contentHeight") - view.height())
+                offset = view.property("contentY") + y - view.height() / 2
+                view.setProperty("contentY", min(maximum, max(0, offset)))
+                wait_for(settled, "scroll: " + name)
+            assert 0 <= item.mapToItem(view, item.boundingRect().center()).y() < view.height(), name
         point = item.mapToScene(item.boundingRect().center()).toPoint()
         assert window.contentItem().boundingRect().contains(point), f"{name} outside window at {point}"
         QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point)

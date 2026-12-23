@@ -101,7 +101,7 @@ class Sources(Rows):
         self.source_data = sources
         from gov_report.config import load_yaml
         self.locations = load_yaml(ROOT/'config'/'map-regions.yaml')
-        super().__init__(self._rows(sources), ["siteId", "siteName", "region", "department", "siteUrl", "channels", "selected"])
+        super().__init__(self._rows(sources), ["siteId", "siteName", "region", "department", "departmentGroup", "siteUrl", "channels", "selected"])
 
     @staticmethod
     def _rows(sources):
@@ -110,6 +110,7 @@ class Sources(Rows):
         rows = [dict(
             siteId=i, siteName=row["name"], region=row.get("region", ""),
             department=row.get("department", ""), siteUrl=row["base_url"],
+            departmentGroup="工信" if row.get("department") == "经信" else row.get("department", ""),
             channels=len(core_urls(row)), selected=True,
         ) for i, row in enumerate(sources)]
         return rows
@@ -131,7 +132,7 @@ class Sources(Rows):
 
     @Property(int, notify=selectionChanged)
     def departments(self):
-        return len({s['department'] for s in self.rows})
+        return len({s['departmentGroup'] for s in self.rows})
 
     @Property(int, notify=selectionChanged)
     def selectedCount(self):
@@ -242,6 +243,9 @@ class Icons(QQuickImageProvider):
 
 class Workspace(QObject):
     latestReportChanged = Signal()
+    reportCompleted = Signal(str)
+    resumeModelRequested = Signal(str)
+    siteProgressChanged = Signal()
     changed = Signal()
     toast = Signal(str)
     logAdded = Signal()
@@ -252,10 +256,13 @@ class Workspace(QObject):
 
     def __init__(self, sources):
         super().__init__()
+        from gov_report.archive import Archive
+        self._archive = Archive(self)
+        self._archive.changed.connect(self.siteProgressChanged.emit)
         self.sources = sources
         self.logs = Rows([], ["logTime", "level", "message"])
         self.activity = TaskActivity()
-        self.reports = Rows([], ["reportName", "reportPath", "reportDate", "reportSize"])
+        self.reports = Rows([], ["reportName", "reportPath", "reportDate", "reportSize", "reviewable", "revision"])
         self.reports.modelReset.connect(self.latestReportChanged.emit)
         self._model_options = []
         self._initial_settings = {}
@@ -281,6 +288,10 @@ class Workspace(QObject):
     @Property(QObject, constant=True)
     def activityModel(self):
         return self.activity
+
+    @Property(QObject, constant=True)
+    def archive(self):
+        return self._archive
 
     @Property(QObject, constant=True)
     def updater(self):
@@ -321,6 +332,64 @@ class Workspace(QObject):
     def coverageSources(self):
         return getattr(self, "_coverage", {}).get("sources", [])
 
+    @Property("QVariantMap", notify=siteProgressChanged)
+    def siteProgress(self):
+        coverage = getattr(self, "_coverage", {})
+        archive = self.archive.content
+        archived = not self._running and not coverage.get("sources")
+        records = archive.get("siteRows", []) if archived else coverage.get("sources", [])
+        by_name = {row["name"]: row for row in records}
+        names = {r["siteName"] for r in self._active} if self._running else set(by_name)
+        sites, regions = {}, {}
+        for site in self.sources.rows:
+            name = site["siteName"]
+            if name not in names:
+                continue
+            info = by_name.get(name, {})
+            state = "running" if name in self._active_sources else info.get("status") or "pending"
+            label = {"pending": "等待中" if self._running else "未完成", "running": "采集中",
+                     "complete": "已完成", "partial": "待核查", "failed": "采集失败"}.get(state,"未知")
+            hits = (getattr(self, "_site_hits", {}).get(name, 0) if state == "running"
+                    else (info.get("counts") or {}).get("included", 0))
+            sites[name] = dict(status=state, label=label, hits=hits)
+            region = regions.setdefault(site["region"], dict(total=0, done=0, active=0, issues=0))
+            region["total"] += 1
+            region["done"] += int(state in {"complete", "partial", "failed"})
+            region["active"] += int(state == "running")
+            region["issues"] += int(state in {"partial", "failed"})
+        start,end = ((archive["latest"].get("start",""),archive["latest"].get("end","")) if archived
+                     else (coverage.get("start_date", ""),coverage.get("end_date", "")))
+        return dict(sites=sites, regions=regions, start=start, end=end, archived=archived,
+                    pending=coverage.get("pending",0))
+
+    @Slot(str, result="QVariantMap")
+    def inspectSite(self, name):
+        from gov_report.review import problem_rows, web_url
+        source = next((s for s in self.sources.source_data if s["name"]==name), None)
+        if not source:
+            return {}
+        labels = dict(source.get("channel_names", {}))
+        for original,target in source.get("entry_overrides", {}).items():
+            labels.setdefault(target, labels.get(original, ""))
+        channels = [dict(title=labels.get(url) or ("站点首页" if url==source["base_url"] else "栏目入口"),
+                         url=web_url(url)) for url in core_urls(source)]
+        archive = self.archive.content
+        progress = self.siteProgress
+        if progress["archived"]:
+            rows = archive["siteRows"]
+            issues = archive["issues"]
+            path = archive["latest"].get("path", "")
+        else:
+            rows = self.coverageSources
+            issues = list(problem_rows({"sources": [r for r in rows if r["name"]==name]}))
+            path = ""
+        current = next((r for r in rows if r["name"]==name), {})
+        problems = [dict(i,url=web_url(i.get("url"))) for i in issues
+                    if i.get("source_name")==name and i["group"]!="boundary"]
+        return dict(name=name, channels=channels, issues=problems, path=path, pages=current.get("pages") or 0,
+                    failed=current.get("failed_pages") or 0, status=progress["sites"].get(name, {}),
+                    start=progress["start"], end=progress["end"], url=web_url(source["base_url"]))
+
     @Property(str, notify=changed)
     def coverageText(self):
         data = getattr(self, "_coverage", {})
@@ -331,6 +400,7 @@ class Workspace(QObject):
                 f"站点：{data.get('complete', 0)} 完成 · {data.get('partial', 0)} 部分失败 · "
                 f"{data.get('failed', 0)} 采集失败 · {data.get('pending', 0)} 未完成\n"
                 f"候选：{counts.get('included', 0)} 收录 · {counts.get('excluded', 0)} 排除 · "
+                f"{counts.get('unjudged', 0)} 规则未定 · "
                 f"{counts.get('llm_failed', 0)} 待复判 · {counts.get('detail_failed', 0)} 详情异常或待核查 · "
                 f"{counts.get('historical_hint', 0)} 仅见期前日期线索\n"
                 f"非正文附件正常跳过 {counts.get('skipped_attachment', 0)} 个")
@@ -350,6 +420,9 @@ class Workspace(QObject):
             match = re.search(r"周报_(\d{4}-\d{2}-\d{2})_至_(\d{4}-\d{2}-\d{2})$", row["reportName"])
             if match and match[2] > latest.get("end", "") and "attachments" not in Path(row["reportPath"]).parts:
                 latest = dict(start=match[1], end=match[2], path=row["reportPath"])
+                if row.get("reviewable"):
+                    latest["reviewable"] = True
+                    latest["highlights"] = row.get("highlights", [])
         return latest
 
     @Property(bool, constant=True)
@@ -374,7 +447,7 @@ class Workspace(QObject):
 
     @Property(str, notify=changed)
     def stageSummary(self):
-        labels = {"list": "列表", "detail": "正文", "llm": "模型", "attachment": "附件"}
+        labels = {"list": "列表", "list_parse": "列表解析", "detail": "正文", "llm": "模型", "attachment": "附件"}
         rows = []
         for kind, label in labels.items():
             data = self._stage_stats.get(kind, {})
@@ -460,7 +533,7 @@ class Workspace(QObject):
             key=lambda p: p.stat().st_mtime, reverse=True,
         )
         self.reports.replace([dict(
-            reportName=p.stem, reportPath=str(p),
+            reportName=p.stem, reportPath=str(p), reviewable=False, revision=False, reportSearch="",
             reportDate=datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
             reportSize=f"{p.stat().st_size / 1024:.0f} KB",
         ) for p in reports])
@@ -585,6 +658,7 @@ def install_intro_guard(window, timeout_ms=None):
 
 
 def launch_workspace(factory, smoke_check=None, artifacts=None):
+    from gov_report.review import ReviewSession
     QQuickStyle.setStyle("Basic")
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("GovPolicyWeekly")
@@ -594,11 +668,14 @@ def launch_workspace(factory, smoke_check=None, artifacts=None):
     manage_filter = SourceFilter(sources)
     map_filter = SourceFilter(sources)
     log_filter = SourceFilter(backend.logs, ("logTime", "level", "message"), dynamic=True)
+    report_filter = SourceFilter(backend.reports, ("reportName", "reportSearch"), dynamic=True)
+    review = ReviewSession(backend)
     engine = QQmlApplicationEngine()
     engine.addImageProvider("icons", Icons())
     for name, value in {
         "workspaceFonts": fonts, "preview": backend, "sources": sources, "sourceFilter": source_filter,
-        "manageFilter": manage_filter, "mapFilter": map_filter, "logModel": log_filter, "reportModel": backend.reports,
+        "manageFilter": manage_filter, "mapFilter": map_filter, "logModel": log_filter, "reportModel": report_filter,
+        "reportReview": review,
     }.items():
         engine.rootContext().setContextProperty(name, value)
     errors = []

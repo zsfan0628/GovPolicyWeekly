@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
 import time
 import uuid
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from gov_report.config import load_keywords, load_sources
 from gov_report.crawler import GovCrawler, read_manual_urls, dedupe_records, mark_same_text_sources
 from gov_report.date_utils import resolve_date_range
-from gov_report.report import export_all
+from gov_report.report import recover_publication, render_report_files, report_publication
 from gov_report.task_state import TaskState, task_lock
 
 
@@ -65,6 +67,67 @@ def main() -> None:
         run_collection(args)
 
 
+@contextmanager
+def _collection_stage(folder, start, end, downloads):
+    # New attachments and attempt receipts are append-only, never replacements.
+    with ExitStack() as rollback:
+        with report_publication(folder, start, end, collection=True, downloads=downloads) as stage:
+            yield stage, rollback
+        rollback.pop_all()
+
+
+def _add_download(source, dest, rollback):
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    index = 0
+    while True:
+        target = dest if not index else dest.with_name(f"{dest.stem}_{index}{dest.suffix}")
+        try:
+            os.link(source, target)
+        except FileExistsError:
+            index += 1
+            continue
+        except OSError:
+            # Some removable Windows volumes do not support hard links.
+            try:
+                stream = target.open("xb")
+            except FileExistsError:
+                index += 1
+                continue
+            rollback.callback(target.unlink, missing_ok=True)
+            with stream, source.open("rb") as data:
+                shutil.copyfileobj(data, stream)
+        else:
+            rollback.callback(target.unlink, missing_ok=True)
+        return target
+
+
+def _install_attachments(records, stage, folder, rollback):
+    """Publish only completed downloads, retaining the original relative path convention."""
+    installed = {}
+    for record in records:
+        for attachment in record.get("attachments", []):
+            path = attachment.get("local_path")
+            if not path:
+                continue
+            if path not in installed:
+                relative = Path(path)
+                source = stage / relative
+                if (relative.is_absolute() or ".." in relative.parts or relative.parts[:1] != ("attachments",)
+                        or not source.resolve().is_relative_to(stage.resolve() / "attachments")
+                        or not source.is_file() or source.is_symlink()):
+                    raise ValueError("下载的附件路径无效")
+                dest = folder / relative
+                if not dest.parent.resolve().is_relative_to(folder.resolve()):
+                    raise ValueError("附件目录不在任务目录内")
+                target = _add_download(source, dest, rollback)
+                installed[path] = str(target.relative_to(folder))
+            attachment["local_path"] = installed[path]
+    manifest = [dict(title=r["title"], url=r["url"], attachments=r["attachments"])
+                for r in records if r.get("attachments")]
+    for filename, rows in (("attachment_downloads.json", manifest), ("data.json", records)):
+        (stage / filename).write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def run_collection(args) -> None:
     run_start_ts = time.perf_counter()
     def progress(payload):
@@ -113,6 +176,7 @@ def run_collection(args) -> None:
     if (not prior and args.no_cache) or (prior and prior.get("no_cache")):
         metadata["no_cache"] = True
     task = TaskState(state_path, metadata)
+    recover_publication(out_dir, start, end)
     before = task.statuses()
     attempt_id = uuid.uuid4().hex
     attempt_dir = out_dir / "attempts" / attempt_id
@@ -163,63 +227,70 @@ def run_collection(args) -> None:
         records.extend(crawler.crawl_manual_urls(manual_urls, start, end))
     records = task.records()
     coverage = task.summary()
-    history = [dict(source=s["name"], url=p["url"], title=p["title"], column=p["column"], reason=p["reason"])
-               for s in coverage["sources"] for p in s["issues"] if p["status"]=="historical_hint"]
-    (out_dir/"historical_date_hints.json").write_text(json.dumps(history,ensure_ascii=False,indent=2),encoding="utf-8")
-    new_columns = [dict(source=name, url=url, **p) for name, url, p in task.rows("column_review")]
-    (out_dir / "column_review.json").write_text(json.dumps(new_columns, ensure_ascii=False, indent=2), encoding="utf-8")
-    attachment_candidates = [dict(source=name, url=url, title=p.get("item", {}).get("title", ""),
-                                  column=p.get("column", ""), list_date=p.get("item", {}).get("publish_date"),
-                                  reason=p.get("reason", "附件内容未解析"))
-                             for name, url, p in task.rows("candidate") if p.get("status") == "skipped_attachment"]
-    (out_dir / "attachment_candidates.json").write_text(json.dumps(attachment_candidates, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out_dir / "coverage_summary.json").write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
-    progress({"event": "coverage", "summary": coverage})
+    with _collection_stage(out_dir, start, end, args.download_attachments) as (stage, rollback):
+        history = [dict(source=s["name"], url=p["url"], title=p["title"], column=p["column"], reason=p["reason"])
+                   for s in coverage["sources"] for p in s["issues"] if p["status"]=="historical_hint"]
+        (stage/"historical_date_hints.json").write_text(json.dumps(history,ensure_ascii=False,indent=2),encoding="utf-8")
+        new_columns = [dict(source=name, url=url, **p) for name, url, p in task.rows("column_review")]
+        (stage / "column_review.json").write_text(json.dumps(new_columns, ensure_ascii=False, indent=2), encoding="utf-8")
+        attachment_candidates = [dict(source=name, url=url, title=p.get("item", {}).get("title", ""),
+                                      column=p.get("column", ""), list_date=p.get("item", {}).get("publish_date"),
+                                      reason=p.get("reason", "附件内容未解析"))
+                                 for name, url, p in task.rows("candidate") if p.get("status") == "skipped_attachment"]
+        (stage / "attachment_candidates.json").write_text(json.dumps(attachment_candidates, ensure_ascii=False, indent=2), encoding="utf-8")
+        (stage / "coverage_summary.json").write_text(json.dumps(coverage, ensure_ascii=False, indent=2), encoding="utf-8")
+        progress({"event": "coverage", "summary": coverage})
 
-    # 再去重一次：同时按规范化URL、标题+日期+来源、正文hash去重。
-    records = dedupe_records(records)
-    mark_same_text_sources(records)
-    records = sorted(records, key=lambda x: (x.get("publish_date", ""), x.get("source_name", "")), reverse=True)
+        # Keep separate sources with the same text; deduplicate by canonical URL only.
+        records = dedupe_records(records)
+        mark_same_text_sources(records)
+        records = sorted(records, key=lambda x: (x.get("publish_date", ""), x.get("source_name", "")), reverse=True)
 
-    progress({"event": "export_started", "record_count": len(records)})
-    export_start = time.perf_counter()
-    paths = export_all(records, out_dir, start, end, keywords,
-                       report_context={"coverage": coverage, "stages": crawler.metrics.snapshot()})
-    export_seconds = time.perf_counter() - export_start
+        progress({"event": "export_started", "record_count": len(records)})
+        export_start = time.perf_counter()
+        names = render_report_files(records, stage, start, end, keywords,
+                                    report_context={"coverage": coverage, "stages": crawler.metrics.snapshot()})
+        export_seconds = time.perf_counter() - export_start
+        crawler.output_dir = stage
+        crawler.attachments_dir = stage / "attachments"
+        crawler.download_record_attachments(records)
+        if args.download_attachments:
+            _install_attachments(records, stage, out_dir, rollback)
+        crawler.write_log()
+
+        elapsed = time.perf_counter() - run_start_ts
+        elapsed_text = format_duration(elapsed)
+        runtime_info = {
+            **attempt, "finished_at": datetime.now(timezone.utc).isoformat(),
+            "cache_enabled": not args.no_cache, "candidate_outcomes": coverage["counts"],
+            "included_before_deduplication": coverage["counts"]["included"],
+            "elapsed_seconds": round(elapsed, 3),
+            "elapsed_text": elapsed_text,
+            "record_count": len(records),
+            "start_date": f"{start:%Y-%m-%d %H:%M:%S}",
+            "end_date": f"{end:%Y-%m-%d %H:%M:%S}",
+            "workers": args.workers,
+            "full_scan": args.full_scan,
+            "stages": crawler.metrics.snapshot(),
+            "llm": crawler.llm_statistics(),
+            "coverage": coverage,
+            "export_seconds": round(export_seconds, 3),
+        }
+        (stage / "runtime_summary.json").write_text(json.dumps(runtime_info, ensure_ascii=False, indent=2), encoding="utf-8")
+        with (stage / "crawl_log.txt").open("a", encoding="utf-8") as f:
+            f.write(f"\n程序运行总时长：{elapsed_text}（{elapsed:.3f} 秒）\n")
+        after = task.statuses()
+        changes = [dict(kind=k[0], source=k[1], url=k[2], previous=before.get(k), current=status)
+                   for k, status in after.items() if before.get(k) != status]
+        rollback.callback((attempt_dir / "changes.json").unlink, missing_ok=True)
+        (attempt_dir / "changes.json").write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
+        for filename in ("crawl_log.txt", "runtime_summary.json"):
+            rollback.callback((attempt_dir / filename).unlink, missing_ok=True)
+            shutil.copy2(stage / filename, attempt_dir / filename)
+
+    paths = {key: str(out_dir / name) for key, name in names.items()}
     progress({"event": "report_ready", "record_count": len(records), "paths": paths,
               "seconds": export_seconds})
-    crawler.download_record_attachments(records)
-    if args.download_attachments and paths.get("json"):
-        Path(paths["json"]).write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
-    crawler.write_log()
-
-    elapsed = time.perf_counter() - run_start_ts
-    elapsed_text = format_duration(elapsed)
-    runtime_info = {
-        **attempt, "finished_at": datetime.now(timezone.utc).isoformat(),
-        "cache_enabled": not args.no_cache, "candidate_outcomes": coverage["counts"],
-        "included_before_deduplication": coverage["counts"]["included"],
-        "elapsed_seconds": round(elapsed, 3),
-        "elapsed_text": elapsed_text,
-        "record_count": len(records),
-        "start_date": f"{start:%Y-%m-%d %H:%M:%S}",
-        "end_date": f"{end:%Y-%m-%d %H:%M:%S}",
-        "workers": args.workers,
-        "full_scan": args.full_scan,
-        "stages": crawler.metrics.snapshot(),
-        "llm": crawler.llm_statistics(),
-        "coverage": coverage,
-        "export_seconds": round(export_seconds, 3),
-    }
-    (out_dir / "runtime_summary.json").write_text(json.dumps(runtime_info, ensure_ascii=False, indent=2), encoding="utf-8")
-    with (out_dir / "crawl_log.txt").open("a", encoding="utf-8") as f:
-        f.write(f"\n程序运行总时长：{elapsed_text}（{elapsed:.3f} 秒）\n")
-    after = task.statuses()
-    changes = [dict(kind=k[0], source=k[1], url=k[2], previous=before.get(k), current=status)
-               for k, status in after.items() if before.get(k) != status]
-    (attempt_dir / "changes.json").write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
-    for filename in ("crawl_log.txt", "runtime_summary.json"):
-        shutil.copy2(out_dir / filename, attempt_dir / filename)
 
     print("\n生成完成：")
     for k, v in paths.items():

@@ -7,12 +7,12 @@ import "Pearl.js" as Pearl
 ApplicationWindow {
     id: root
     objectName: "previewWindow"
-    width: 1280; height: 900
+    width: 1366; height: 900
     minimumWidth: 1020; minimumHeight: 740
     // Never expose the native window until its first scene has been selected.
     visible: settingsReady
     title: preview.isDemo ? "政策周报 · 界面预览" : "政策周报"
-    color: !settingsReady || (booting && reveal === 0) ? "#100f14" : Pearl.paper
+    color: !settingsReady || (booting && reveal === 0) ? "#0b0b10" : Pearl.paper
     palette.window: Pearl.paper
     palette.windowText: Pearl.ink
     palette.text: Pearl.ink
@@ -26,18 +26,81 @@ ApplicationWindow {
     font.family: workspaceFonts.sans
     font.pixelSize: 13
     property int page: 0
+    property bool reviewing: false
+    property bool comparing: false
+    property bool collapsed: false
+    readonly property bool compactRail: width < 1170 || reviewing || comparing || collapsed
+    readonly property real inset: Math.min(42, Math.round(shell.width * 0.035))
+    readonly property int section: {
+        if (page === 4 && home.checking) return 5
+        if (page === 2 && !preview.isDemo) {
+            if (library.showReports) return 8
+            if (library.criteria.starred) return 6
+            if (library.criteria.reading === "有批注") return 7
+        }
+        return page
+    }
+    property bool alwaysIntro: false
+    property string pendingQuery: ""
+    property var pendingSupplement: null
+    property var pendingMatch:null
+    property bool recoverAfterOpen:false
+    property int returnPage: 0
+    property bool closeAfterReview: false
+    function showReview(path, uid=-1, query="", supplement=null, match=null) {
+        if (!path || reportReview.busy || preview.running) return
+        pendingReviewRow = uid
+        pendingQuery = query
+        pendingSupplement = supplement
+        pendingMatch = match
+        returnPage = root.page
+        reportReview.load(path)
+    }
+    function navigate(index, returning=false) {
+        if (reportReview.busy) return
+        if (reviewing) reviewPane.remember()
+        if (reviewing && reviewPane.unsaved) {
+            discardDialog.destination = index
+            closeAfterReview = false
+            discardDialog.returning = returning
+            discardDialog.open()
+            return
+        }
+        if (!returning) comparing = false
+        reviewing = false
+        enterSection(index, returning)
+    }
+    function enterSection(index, returning) {
+        if (!returning && (index===4 || index===5)) home.checking = index===5
+        if (!returning && (index===2 || index>=6)) {
+            if (index===8) library.showReports = true
+            else if (index===6) library.openTopic({starred:true})
+            else if (index===7) library.openTopic({reading:"有批注"})
+            else if (library.criteria.starred || library.criteria.reading==="有批注") library.openTopic({})
+            else library.showReports = false
+        }
+        page = index===5 ? 4 : index>=6 ? 2 : index
+    }
+    function openLibrary(topic) {
+        if (reportReview.busy || root.reviewing) return
+        navigate(2)
+        library.openTopic(topic)
+    }
     property bool siteMapMode: true
     property bool reducedMotion: false
     property bool reducedTransparency: !preview.shaderSupported
     property string drawer: ""
     property bool inspectLastTask: false
     property bool technicalDetails: false
+    readonly property bool showRecap: !preview.isDemo && !preview.running && !preview.lastPdf &&
+        preview.state === "待开始" && !!preview.latestReport.highlights && preview.latestReport.highlights.length>0
+    property int pendingReviewRow: -1
     onTechnicalDetailsChanged: { if (technicalDetails && logs.followTail) Qt.callLater(function(){logs.positionViewAtEnd()}) }
     readonly property bool showMonitor: preview.running || (inspectLastTask && preview.hasTask)
     function toggleDrawer(key) { drawer = drawer === key ? "" : key }
     readonly property string serif: workspaceFonts.serif
     property real introProgress: 0
-    readonly property int introDuration: 4800
+    readonly property int introDuration: 5400
     readonly property real reveal: !settingsReady ? 0 : booting ? startup.workspaceReveal : 1
     property bool booting: false
     property string toastText: ""
@@ -46,12 +109,11 @@ ApplicationWindow {
     readonly property var updates: preview.updater
     property string desiredModel: ""
     readonly property int activeRecentDays: matchesRecentDays(7) ? 7 : matchesRecentDays(30) ? 30 : 0
-    property var pageTitles: ["采集工作台", "站点管理", "历史报告", "偏好设置"]
-    property var pageLabels: ["采集任务", "站点管理", "历史报告", "设置"]
+    readonly property var pageTitles: ["采集中心", "站点管理", "政策库", "偏好设置", "工作台", "待核查", "我的收藏", "我的批注", "历史周报"]
     function replayIntro() {
         if (preview.running) return
         if (reducedMotion) { finishIntro(); return }
-        intro.stop(); page=0; inspectLastTask=false; introProgress=0; booting=true
+        intro.stop(); inspectLastTask=false; introProgress=0; booting=true
         startup.forceActiveFocus()
         intro.start()
     }
@@ -77,6 +139,7 @@ ApplicationWindow {
             openai_base_url: apiUrl.text, openai_api_key: apiKey.text, openai_model: modelBox.currentText,
             use_llm: llmEnabled.checked, download_attachments: attachments.checked,
             date_review_budget: limitDateRequests.checked ? dateRequestLimit.value : null,
+            intro_seen: true, always_intro: root.alwaysIntro,
             browser_fallback: browserFallback.checked, strict_mode: strictMode.checked,
             verify_ssl: verifySsl.checked, allow_rule_fallback: ruleFallback.checked,
             sleep_seconds: interval.value / 10, reduced_motion: root.reducedMotion,
@@ -110,13 +173,27 @@ ApplicationWindow {
         root.reducedMotion = s.reduced_motion || false
         root.reducedTransparency = !preview.shaderSupported || s.reduced_transparency || false
         selectSavedModel()
-        replayIntro()
+        root.page = preview.isDemo ? 0 : 4
+        root.alwaysIntro = !!s.always_intro
+        if (!preview.isDemo && s.intro_seen && !root.alwaysIntro) finishIntro()
+        else replayIntro()
         settingsReady = true
     }
     onReducedMotionChanged: { if (booting && reducedMotion) finishIntro(); queueSave() }
     onReducedTransparencyChanged: queueSave()
     onPageChanged: { if (settingsReady && page === 2) preview.refreshReports() }
+    Shortcut {
+        sequences:[StandardKey.Find,"Ctrl+K"]
+        enabled:!root.booting && !root.reviewing && !preview.isDemo && !reportReview.busy
+                && (root.page===4 || root.page===2) && !updateDialog.visible && !coverageDialog.visible && !siteInspector.visible
+        onActivated:{ root.navigate(2); library.focusQuery() }
+    }
     onClosing: function(close) {
+        if (reportReview.busy) { close.accepted = false; return }
+        if (reviewing) reviewPane.remember()
+        if (reviewing && reviewPane.unsaved) {
+            close.accepted = false; closeAfterReview = true; discardDialog.open(); return
+        }
         if (settingsReady) preview.saveConfig(root.currentOptions())
         if (preview.running) { close.accepted = false; exitDialog.open() }
     }
@@ -139,6 +216,60 @@ ApplicationWindow {
         function onModelsChanged() { Qt.callLater(function() { root.selectSavedModel(); root.queueSave() }) }
         function onCloseReady() { root.close() }
         function onApiBaseResolved(url) { apiUrl.text = url }
+        function onResumeModelRequested(message) {
+            resumeDialog.message=message
+            resumeDialog.open()
+        }
+        function onReportCompleted(path) {
+            preview.archive.chooseEdition("")
+            if (root.page === 0 && !root.reviewing && !coverageDialog.visible && !root.technicalDetails)
+                root.showReview(path)
+        }
+    }
+    Connections {
+        target: reportReview
+        function onOpened() {
+            root.reviewing = true
+            if(root.pendingMatch) {
+                const target=reviewPane.report.rows.find(r=>r.edition===root.pendingMatch.edition)
+                if(!target) {
+                    root.reviewing=false
+                    root.pendingMatch=null
+                    preview.toast("文件版本已变化，正在刷新政策库")
+                    preview.refreshReports()
+                    return
+                }
+                root.pendingReviewRow=target.uid
+            }
+            reviewPane.restore(root.pendingQuery, root.pendingReviewRow)
+            if (root.pendingMatch) reviewPane.showMatch(root.pendingMatch.word)
+            root.pendingMatch=null
+            if (root.pendingSupplement) reviewPane.supplement(root.pendingSupplement)
+            if(root.recoverAfterOpen && root.pendingReviewRow< -1) reportReview.recover(root.pendingReviewRow)
+            root.recoverAfterOpen=false
+            root.pendingSupplement=null
+            root.pendingReviewRow=-1
+        }
+        function onSaved(path) {
+            preview.refreshReports()
+            reviewPane.restoreSaved()
+            preview.toast("已另存修订版，原报告不变")
+        }
+        function onError(message) { root.pendingReviewRow=-1; root.pendingMatch=null; root.recoverAfterOpen=false; preview.toast(message) }
+    }
+    Dialog {
+        id: discardDialog
+        property bool returning:false
+        property int destination:0
+        anchors.centerIn: parent; modal: true; title: "放弃未保存的修改？"
+        standardButtons: Dialog.Discard | Dialog.Cancel
+        onDiscarded: {
+            reviewPane.closeDrafts()
+            root.reviewing = false
+            if (!returning) root.comparing=false
+            if (root.closeAfterReview) root.close()
+            else root.enterSection(destination, returning)
+        }
     }
     Timer { id: toastTimer; interval: 3500; onTriggered: root.toastShown = false }
 
@@ -156,10 +287,6 @@ ApplicationWindow {
         visible: false
         textureSize: Qt.size(root.width, root.height)
     }
-    Rectangle {
-        y: 65; width: parent.width; height: parent.height - y
-        color: Pearl.paper
-    }
 
     component SmallLabel: Text {
         color: Pearl.muted
@@ -170,6 +297,7 @@ ApplicationWindow {
         required property int days
         readonly property bool selected: root.activeRecentDays === days
         text: "近 " + days + " 天"
+        hint: { let range = root.recentRange(days); return range.start + " 至 " + range.end }
         compact: true
         tone: "ghost"
         Accessible.checkable: true
@@ -199,89 +327,142 @@ ApplicationWindow {
         Toggle { id: switcher; Accessible.name: label }
     }
 
+    StudioRail {
+        id:mainNavigation
+        anchors { left:parent.left; top:parent.top; bottom:parent.bottom }
+        width:root.compactRail ? 68 : Math.min(218, Math.round(root.width * 0.164))
+        compact:root.compactRail; opacity:root.reveal
+        titleOpacity:root.booting ? startup.handoff : 1
+        currentIndex:root.section
+        topics:home.topics
+        outstanding:home.unchecked.length
+        saved:home.savedCount
+        annotated:home.noteCount
+        enabled:!reportReview.busy
+        onChosen:function(index) { root.navigate(index) }
+        onTopicChosen:function(topic) { root.openLibrary(topic) }
+    }
     ColumnLayout {
         id: shell
-        anchors.fill: parent
-        spacing: 0
-        opacity: root.reveal
-        Item {
-            Layout.fillWidth: true; Layout.preferredHeight: 65
-            RowLayout {
-                anchors { left: parent.left; leftMargin: 28; verticalCenter: parent.verticalCenter }
-                spacing: 10
-                Rectangle {
-                    width: 30; height: 34; radius: 5; color: Pearl.soft
-                    Icon { anchors.centerIn: parent; name: "file-text"; tint: Pearl.muted; width: 19; height: 19 }
+        anchors { fill:parent; leftMargin:mainNavigation.width }
+        spacing:0; opacity:root.reveal
+        RowLayout {
+            Layout.fillWidth:true; Layout.leftMargin:root.inset-7; Layout.rightMargin:root.inset
+            Layout.preferredHeight:64; spacing:12; visible:!root.reviewing && !root.comparing
+            AppButton {
+                objectName:"toggleSidebar"; visible:root.width>=1170
+                iconName:"panel-left"; compact:true; tone:"ghost"
+                hint:root.collapsed?"展开侧栏":"收起侧栏"
+                onClicked:root.collapsed=!root.collapsed
+            }
+            Rectangle { width:1; height:16; color:Pearl.line; visible:root.width>=1170; Layout.rightMargin:5 }
+            DeskText { text:root.pageTitles[root.section]; font.weight:Font.DemiBold }
+            DeskText { text:"/"; visible:chooser.visible; color:Pearl.line }
+            EditionPicker {
+                id:chooser; report:home.report; editions:home.catalog.editions || []
+                visible:root.page===4 && home.hasReport; enabled:!reportReview.busy
+                Layout.leftMargin:-7
+            }
+            DeskText { visible:preview.isDemo; text:"离线演示"; color:Pearl.active; muted:true }
+            DeskText {
+                text:reportReview.busy ? reportReview.activity : ""
+                Layout.fillWidth:true; Layout.preferredWidth:0; Layout.minimumWidth:0
+                muted:true; color:Pearl.active; horizontalAlignment:Text.AlignRight
+            }
+            AppButton {
+                objectName:"availableUpdate"; visible:!!root.updates && root.updates.available
+                iconName:"arrow-down"; tone:"ghost"; hint:"有可用更新"; compact:true
+                background:Rectangle { radius:height/2; color:Pearl.soft; border.color:Pearl.frame }
+                onClicked:updateDialog.open()
+            }
+            DeskButton {
+                objectName:"searchLibrary"; visible:root.page===4; enabled:!reportReview.busy
+                implicitHeight:36; implicitWidth:shell.width<1070 ? 175 : 216
+                Accessible.name:"搜索政策库"
+                onClicked:root.openLibrary({})
+                background:Rectangle {
+                    radius:7; color:parent.hovered ? Pearl.paper : "#fafaf9"
+                    border.color:parent.visualFocus ? Pearl.frame : Pearl.faint
                 }
-                ColumnLayout {
-                    spacing: 2
-                    Text { id: brandTitle; objectName: "brandTitle"; text: "政策周报"; color: Pearl.ink; font.family:root.serif; font.pixelSize: 23; font.weight: Font.DemiBold; opacity:root.booting ? startup.handoff : 1 }
+                contentItem:RowLayout {
+                    spacing:8
+                    Icon {name:"search";Layout.preferredWidth:16;Layout.preferredHeight:16;Layout.leftMargin:12}
+                    DeskText {text:"搜索政策、机构或文号";muted:true;font.pixelSize:13;Layout.fillWidth:true}
                 }
             }
-            Loader {
-                anchors.left: parent.left; anchors.leftMargin: 210; anchors.verticalCenter: parent.verticalCenter
-                sourceComponent: GlassNavigation {
-                    id: mainNavigation; objectName: "mainNavigation"
-                    currentIndex: root.page
-                    reducedMotion: root.reducedMotion
-                    reducedTransparency: root.reducedTransparency
-                    texture: backdropTexture; scene: root.contentItem
-                    onChosen: function(index) { root.page = index }
-                }
+            AppButton {
+                visible:root.page===4 && home.hasReport
+                iconName:"file-text"; text:"查看 PDF"; onClicked:preview.openFile(home.report.path)
             }
-            RowLayout {
-                anchors { right: parent.right; rightMargin: 28; verticalCenter: parent.verticalCenter }
-                spacing: 12
-                Text { visible:preview.isDemo; text:"离线演示"; color:Pearl.active; font.pixelSize:11 }
-                AppButton { iconName: "rotate-ccw"; tone: "ghost"; hint: "重播启动动画"; enabled:!preview.running; onClicked: root.replayIntro() }
+            AppButton {
+                objectName:"homeCollect"; visible:root.page===4
+                text:preview.running?"查看进度":"新建采集"
+                tone:"primary"; iconName:preview.running?"activity":"plus"; onClicked:root.navigate(0)
+            }
+                AppButton {
+                    objectName: "reviewRecent"
+                    visible: !preview.isDemo && !preview.running && root.page === 0 && (!!preview.lastPdf || !!preview.latestReport.reviewable)
+                    text: reportReview.busy ? "正在读取" : preview.lastPdf ? "回顾本次任务" : "回顾最近一期"
+                    iconName: "file-text"; onClicked: root.showReview(preview.lastPdf || preview.latestReport.path)
+                }
+                AppButton {
+                    objectName: "openLastPdf"; visible: root.page===0 && !preview.isDemo && preview.lastPdf.length > 0
+                    text: "打开本次 PDF"; iconName: "external-link"
+                    onClicked: preview.openFile(preview.lastPdf)
+                }
+                AppButton {
+                    objectName: "startButton"
+                    visible: root.page === 0
+                    text: preview.stopping ? "正在停止" : preview.running ? "停止" : preview.isDemo ? "开始演示" : "开始生成"
+                    iconName: preview.running ? "square" : "play"
+                    tone: preview.running ? "danger" : "primary"
+                    enabled: !preview.stopping && !preview.modelsLoading && !preview.modelTesting && (preview.running || (sources.selectedCount > 0 && calendarArc.valid))
+                    onClicked: {
+                        if (preview.running) preview.stop()
+                        else if (!preview.isDemo && scanMode.currentIndex===2) freshDialog.open()
+                        else preview.start(startDate.value,endDate.value,Object.assign({},root.currentOptions(),{rules_only:scanMode.currentIndex===0}))
+                    }
+                }
+
+        }
+        Separator { visible:!root.reviewing && !root.comparing; color:Pearl.faint }
+        HomePane {
+            id: home; objectName:"homePane"; visible: root.page===4 && !root.reviewing && !root.comparing
+            Layout.fillWidth:true; Layout.fillHeight:true
+            onRecover:{coverageDialog.expandedSource="";coverageDialog.open()}
+            onCompare:root.comparing=true
+            onReview:function(path,uid) { root.showReview(path,uid) }
+            onSites:root.navigate(1)
+        }
+        ComparePane {
+            id: comparison; visible:root.comparing && !root.reviewing
+            Layout.fillWidth:true;Layout.fillHeight:true
+            onBack:root.comparing=false
+            onReview:function(path,uid,supplement) { root.showReview(path,uid,"",supplement) }
+            onRecover:function(path,uid) {
+                if (reportReview.busy || preview.running) return
+                root.recoverAfterOpen=true
+                root.showReview(path,uid)
             }
         }
+        ReviewPane {
+            id: reviewPane; objectName: "reviewPane"; visible: root.reviewing
+            Layout.fillWidth: true; Layout.fillHeight: true
+            onBack: root.navigate(root.returnPage, true)
+            onReview:function(path,uid) { root.showReview(path,uid) }
+        }
         ColumnLayout {
+            visible: !root.reviewing && !root.comparing && root.page!==4
+            enabled: !reportReview.busy
             Layout.fillHeight: true; Layout.fillWidth: true
             spacing: 0
-            Rectangle {
-                Layout.fillWidth: true; height: 1; color: "#80ffffff"
-            }
-            Item {
-                Layout.fillWidth: true; Layout.preferredHeight: root.page === 0 ? 70 : 64
-                ColumnLayout {
-                    anchors { left: parent.left; leftMargin: 30; verticalCenter: parent.verticalCenter }
-                    spacing: 6
-                    Text { text: root.page === 0 ? "本期政策周报" : root.pageTitles[root.page]; color: Pearl.ink; font.family:root.serif; font.pixelSize: root.page === 0 ? 32 : 25; font.weight: Font.DemiBold }
-                }
-                RowLayout {
-                    anchors { right: parent.right; rightMargin: 30; verticalCenter: parent.verticalCenter }
-                    spacing: 12
-                    AppButton {
-                        objectName: "openLastPdf"; visible: !preview.isDemo && preview.lastPdf.length > 0
-                        text: "打开本次 PDF"; iconName: "external-link"
-                        onClicked: preview.openFile(preview.lastPdf)
-                    }
-                    AppButton {
-                        objectName: "availableUpdate"; visible: !!root.updates && root.updates.available
-                        iconName: "arrow-down"; tone: "ghost"; hint: "有可用更新"
-                        implicitWidth:40; implicitHeight:40
-                        background: Item { Rectangle { anchors.centerIn:parent; width:30; height:30; radius:15; border.color:Pearl.frame; color:parent.parent.hovered ? Pearl.soft : Pearl.surface } }
-                        onClicked: updateDialog.open()
-                    }
-                    AppButton {
-                        objectName: "startButton"
-                        visible: root.page === 0
-                        text: preview.stopping ? "正在停止" : preview.running ? "停止" : preview.isDemo ? "开始演示" : "开始生成"
-                        iconName: preview.running ? "square" : "play"
-                        tone: preview.running ? "danger" : "primary"
-                        enabled: !preview.stopping && !preview.modelsLoading && !preview.modelTesting && (preview.running || (sources.selectedCount > 0 && calendarArc.valid))
-                        onClicked: preview.running ? preview.stop() : preview.start(startDate.value, endDate.value, root.currentOptions())
-                    }
-                }
-            }
-            Separator {}
             Item {
                 id: pages
                 Layout.fillWidth: true; Layout.fillHeight: true
 
                 ColumnLayout {
                     id: collectionPage
+                    readonly property bool compact: arrangement.height < 380
                     anchors.fill: parent
                     opacity: root.page === 0 ? 1 : 0
                     visible: opacity > 0
@@ -289,48 +470,69 @@ ApplicationWindow {
                     Behavior on opacity { NumberAnimation { duration: root.reducedMotion ? 0 : 170 } }
                     spacing: 0
                     RowLayout {
-                        readonly property bool needsSpace: root.showMonitor || root.drawer !== "" || !logToggle.checked
-                        Layout.fillWidth:true; Layout.fillHeight:needsSpace; Layout.leftMargin:28; Layout.rightMargin:28
-                        Layout.preferredHeight: needsSpace ? -1 : Math.max(calendarArc.Layout.preferredHeight + 110, configContent.implicitHeight + 16)
-                        Layout.topMargin:14; Layout.bottomMargin:12; spacing:26
+                        id: arrangement
+                        Layout.fillWidth:true; Layout.fillHeight:true; Layout.minimumHeight:0
+                        Layout.leftMargin:root.inset; Layout.rightMargin:root.inset
+                        Layout.topMargin:collectionPage.height < 660 ? 12 : 20; Layout.bottomMargin:12
+                        spacing:root.inset
                         ColumnLayout {
-                            objectName:"taskInspector"; Layout.preferredWidth:Math.max(340, pages.width*.41-32)
+                            objectName:"taskInspector"; Layout.preferredWidth:Math.max(344, (arrangement.width - 2 * arrangement.spacing) * .45)
                             Layout.minimumWidth:Layout.preferredWidth; Layout.maximumWidth:Layout.preferredWidth
-                            Layout.fillHeight:true; spacing:12
-                            ColumnLayout {
-                                visible:!root.showMonitor; enabled:!preview.modelTesting; Layout.fillWidth:true; Layout.fillHeight:true; spacing:12
-                                HorizonCalendar {
-                                    id:calendarArc; objectName:"horizonCalendar"; Layout.fillWidth:true
-                                    Layout.preferredHeight:Math.min(220, Math.max(150, root.height*.22))
-                                    start:startDate.value; end:endDate.value
+                            Layout.fillHeight:true; Layout.minimumHeight:0
+                            ScrollView {
+                                id: schedule
+                                visible:!root.showMonitor; enabled:!preview.modelTesting
+                                Layout.fillWidth:true; Layout.fillHeight:true; Layout.minimumHeight:0
+                                contentWidth:availableWidth; contentHeight:scheduleContent.implicitHeight
+                                ScrollBar.horizontal.policy:ScrollBar.AlwaysOff; clip:true
+                                ColumnLayout {
+                                    id:scheduleContent
+                                    width:schedule.availableWidth - 8; spacing:collectionPage.compact ? 10 : 16
+                                    RowLayout {
+                                        Layout.fillWidth: true; Layout.minimumHeight:38; spacing:8
+                                        objectName: "dateSection"
+                                        Icon { name:"calendar-days"; width:17; height:17; tint:Pearl.accent }
+                                        Text { text:"统计周期"; color:Pearl.ink; font.pixelSize:16; font.weight:Font.DemiBold; Layout.fillWidth:true }
+                                        DatePreset { objectName: "recent7Days"; days: 7 }
+                                        DatePreset { objectName: "recent30Days"; days: 30 }
+                                    }
+                                    HorizonCalendar {
+                                        id:calendarArc; objectName:"horizonCalendar"; Layout.fillWidth:true
+                                        Layout.preferredHeight:Math.max(156, Math.min(182, arrangement.height - 184))
+                                        start:startDate.value; end:endDate.value
+                                    }
+                                    RowLayout {
+                                        objectName: "dateFields"
+                                        Layout.fillWidth: true; spacing: 8
+                                        DateField { onValueChanged: root.queueSave(); id: startDate; objectName: "startDate"; Layout.fillWidth: true; Layout.minimumWidth: 130; glassTexture: backdropTexture; glassScene: root.contentItem; reducedTransparency: root.reducedTransparency }
+                                        Text { text: "至"; color: Pearl.muted; font.pixelSize: 12 }
+                                        DateField { onValueChanged: root.queueSave(); id: endDate; objectName: "endDate"; Layout.fillWidth: true; Layout.minimumWidth: 130; glassTexture: backdropTexture; glassScene: root.contentItem; reducedTransparency: root.reducedTransparency }
+                                    }
+                                    SmallLabel { visible:!calendarArc.valid; text:"开始日期不能晚于结束日期"; color:Pearl.critical }
+                                    Separator {}
+                                    RowLayout {
+                                        Layout.fillWidth:true; spacing:8
+                                        Icon { name:"file-text"; width:16; height:16; tint:Pearl.accent }
+                                        SmallLabel { text:"最近一期"; Layout.fillWidth:true }
+                                        AppButton { objectName:"latestReport"; compact:true; tone:"ghost"; enabled:!!preview.latestReport.path
+                                            iconName:enabled ? "external-link" : ""
+                                            text:!enabled ? "暂无周报" : preview.latestReport.start===preview.latestReport.end
+                                                 ? preview.latestReport.start : preview.latestReport.start+" 至 "+preview.latestReport.end
+                                            hint:enabled ? "打开周报 PDF" : ""; onClicked:preview.openFile(preview.latestReport.path) }
+                                    }
                                 }
-                                RowLayout {
-                                    Layout.fillWidth: true; Layout.minimumHeight:32
-                                    objectName: "dateSection"
-                                    SmallLabel { text:"统计周期"; Layout.fillWidth:true }
-                                    DatePreset { objectName: "recent7Days"; days: 7 }
-                                    DatePreset { objectName: "recent30Days"; days: 30 }
-                                }
-                                RowLayout {
-                                    objectName: "dateFields"
-                                    Layout.fillWidth: true; spacing: 12
-                                    DateField { onValueChanged: root.queueSave(); id: startDate; objectName: "startDate"; Layout.fillWidth: true; Layout.minimumWidth: 130; glassTexture: backdropTexture; glassScene: root.contentItem; reducedTransparency: root.reducedTransparency }
-                                    Text { text: "至"; color: Pearl.muted; font.pixelSize: 12 }
-                                    DateField { onValueChanged: root.queueSave(); id: endDate; objectName: "endDate"; Layout.fillWidth: true; Layout.minimumWidth: 130; glassTexture: backdropTexture; glassScene: root.contentItem; reducedTransparency: root.reducedTransparency }
-                                }
-                                Item { Layout.fillHeight:true }
                             }
                             ScrollView {
                                 id: monitorScroll
                                 objectName: "monitorScroll"
                                 Layout.fillWidth:true; Layout.fillHeight:true; visible:root.showMonitor
-                                contentWidth: availableWidth
+                                contentWidth: availableWidth; contentHeight: monitorColumn.implicitHeight + 12
                                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
                                 clip: true
                                 ColumnLayout {
-                                    objectName: "monitorColumn"
-                                    width: monitorScroll.availableWidth - 36
-                                    x: 18; y: 16; spacing: 12
+                                    id:monitorColumn; objectName: "monitorColumn"
+                                    width: monitorScroll.availableWidth - 12
+                                    y: 6; spacing: 12
                                     RowLayout {
                                         Layout.fillWidth: true
                                         Icon { name: "activity"; width: 16; height: 16; tint: Pearl.accent }
@@ -412,28 +614,39 @@ ApplicationWindow {
                         Rectangle { Layout.fillHeight:true; width:1; color:Pearl.line }
                         ScrollView {
                             id:configScroll; objectName:"configScroll"; Layout.fillWidth:true; Layout.fillHeight:true
-                            contentWidth:availableWidth; contentHeight:configContent.implicitHeight+16
+                            Layout.minimumWidth:0; Layout.minimumHeight:0
+                            contentWidth:availableWidth; contentHeight:configContent.implicitHeight+6
                             ScrollBar.horizontal.policy:ScrollBar.AlwaysOff; clip:true
                             ColumnLayout {
-                                id:configContent; objectName:"configContent"; width:configScroll.availableWidth-12; spacing:12
+                                id:configContent; objectName:"configContent"; width:configScroll.availableWidth-8
+                                spacing:collectionPage.compact ? 8 : 12
                                 RowLayout {
-                                    Layout.fillWidth:true
-                                    Text { text:"采集安排"; font.family:root.serif; font.pixelSize:23; color:Pearl.ink; Layout.fillWidth:true }
-                                    SmallLabel { text:preview.state; color:Pearl.active }
-                                    AppButton { compact:true; tone:"ghost"; visible:preview.hasTask && !preview.running
-                                        iconName:root.inspectLastTask ? "calendar-days" : "activity"
-                                        hint:root.inspectLastTask ? "返回统计周历" : "查看最近任务概况"
-                                        onClicked:root.inspectLastTask=!root.inspectLastTask }
+                                    visible:!preview.isDemo; Layout.fillWidth:true; Layout.minimumHeight:38; spacing:8
+                                    Icon { name:"search"; width:17; height:17; tint:Pearl.accent }
+                                    Text { text:"检索模式"; color:Pearl.ink; font.pixelSize:16; font.weight:Font.DemiBold; Layout.fillWidth:true }
+                                    SmallLabel { text:["仅使用规则", "常规核查 · 复用缓存", "逐项核验 · 跳过缓存"][scanMode.currentIndex] || "" }
                                 }
+                                TabBar {
+                                    visible:!preview.isDemo
+                                    id:scanMode; objectName:"scanMode"; Layout.fillWidth:true; implicitHeight:40
+                                    currentIndex:1; enabled:!preview.running && !preview.modelTesting; padding:3; spacing:2
+                                    background:Rectangle {color:Pearl.paper; radius:6}
+                                    SegmentTab { text:"仅规则"; height:scanMode.availableHeight;ToolTip.visible:hovered;ToolTip.text:"本次不调用模型，模糊候选可能不收录" }
+                                    SegmentTab { text:"标准"; height:scanMode.availableHeight;ToolTip.visible:hovered;ToolTip.text:"复用缓存，按模型设置复判不明确的候选" }
+                                    SegmentTab { text:"深度核验"; height:scanMode.availableHeight;ToolTip.visible:hovered;ToolTip.text:"对已发现的候选核对详情，跳过正文和模型缓存" }
+                                }
+                                Separator { visible:!preview.isDemo }
                                 SourcePicker {
-                                    id:sitePicker; objectName:"sitePicker"; Layout.fillWidth:true; implicitHeight:48
+                                    id:sitePicker; objectName:"sitePicker"; Layout.fillWidth:true; implicitHeight:40
                                     enabled:!preview.running; reducedTransparency:root.reducedTransparency
                                     glassTexture:backdropTexture; glassScene:root.contentItem
                                     onOpenedChanged:if(opened) root.drawer=""
                                 }
+                                Separator {}
                                 DrawerHeading {
-                                    objectName:"modelHeading"; label:"模型复判"; symbol:"sparkles"; fill:Pearl.warm
-                                    summary:llmEnabled.checked ? (modelBox.currentText || "已启用") : "未启用"
+                                    id:modelHeading; objectName:"modelHeading"; label:"模型复判"; symbol:"sparkles"; fill:expanded ? Pearl.paper : Pearl.surface
+                                    implicitHeight:collectionPage.compact ? 36 : 42
+                                    summary:scanMode.currentIndex===0 ? "本次不调用" : llmEnabled.checked ? (modelBox.currentText || "已启用") : "未启用"
                                     expanded:root.drawer==="model"; onClicked:root.toggleDrawer("model")
                                 }
                                 ColumnLayout {
@@ -540,8 +753,10 @@ ApplicationWindow {
                                         }
                                     }
                                 }
+                                Separator {}
                                 DrawerHeading {
-                                    objectName:"advancedHeading"; label:"高级设置"; symbol:"sliders-horizontal"; fill:Pearl.neutral
+                                    id:advancedHeading; objectName:"advancedHeading"; label:"高级设置"; symbol:"sliders-horizontal"; fill:expanded ? Pearl.paper : Pearl.surface
+                                    implicitHeight:collectionPage.compact ? 36 : 42
                                     summary:(interval.value/10).toFixed(1)+" 秒 · 附件"+(attachments.checked ? "开启":"关闭")
                                     expanded:root.drawer==="advanced"; onClicked:root.toggleDrawer("advanced")
                                 }
@@ -587,34 +802,34 @@ ApplicationWindow {
                                         AppButton { text: "更改"; iconName: "folder-open"; tone: "ghost"; compact: true; hint: "选择输出目录"; onClicked: preview.chooseOutput() }
                                     }
                                 }
-                                RowLayout {
-                                    Layout.fillWidth:true; spacing:8
-                                    SmallLabel { text:"最近一期" }
-                                    AppButton { objectName:"latestReport"; compact:true; tone:"ghost"; enabled:!!preview.latestReport.path
-                                        iconName:enabled ? "external-link" : ""
-                                        text:!enabled ? "暂无周报" : preview.latestReport.start===preview.latestReport.end
-                                             ? preview.latestReport.start : preview.latestReport.start+" 至 "+preview.latestReport.end
-                                        hint:enabled ? "打开周报 PDF" : ""; onClicked:preview.openFile(preview.latestReport.path) }
-                                    Item { Layout.fillWidth:true }
-                                }
-                                AppButton { objectName:"taskCoverage"; compact:true; text:"任务详情与恢复"; iconName:"activity"
-                                    visible:preview.hasTask; onClicked:coverageDialog.open() }
                             }
                         }
                     }
                     Separator {}
                     Rectangle {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: logToggle.checked ? Math.max(180, Math.min(240, root.height * 0.26)) : 44
-                        Layout.fillHeight: logToggle.checked && !root.showMonitor && root.drawer === ""
+                        Layout.preferredHeight: !logToggle.checked ? 44
+                            : root.showMonitor || root.drawer !== "" ? Math.min(252, collectionPage.height * .32)
+                            : Math.max(128, Math.min(380, collectionPage.height - 438))
                         color: Pearl.surface
                         Behavior on Layout.preferredHeight { NumberAnimation { duration: root.reducedMotion ? 0 : 160; easing.type: Easing.OutCubic } }
                         ColumnLayout {
                             anchors.fill: parent; spacing: 0
                             RowLayout {
-                                Layout.fillWidth: true; Layout.preferredHeight: 44; Layout.leftMargin: 28; Layout.rightMargin: 18
-                                Text { text:root.technicalDetails ? "技术明细" : "任务动态"; color:Pearl.ink; font.family:root.serif; font.pixelSize:18 }
+                                Layout.fillWidth: true; Layout.preferredHeight: 44; Layout.leftMargin: root.inset; Layout.rightMargin: root.inset - 8
+                                Icon { name:"activity"; width:17; height:17; tint:Pearl.accent; Layout.rightMargin:4 }
+                                Text { text:root.technicalDetails ? "技术明细" : root.showRecap ? "最近一期" : "任务动态"; color:Pearl.ink; font.weight:Font.DemiBold; font.pixelSize:16 }
+                                SmallLabel { visible:!root.technicalDetails && !root.showRecap; Layout.leftMargin:10
+                                    text:preview.state; color:Pearl.active; Layout.maximumWidth:180; elide:Text.ElideRight }
+                                SmallLabel { visible:root.showRecap && !root.technicalDetails; Layout.leftMargin:10
+                                    text:(preview.latestReport.start || "")+" 至 "+(preview.latestReport.end || "") }
                                 Item { Layout.fillWidth: true }
+                                AppButton { objectName:"taskMonitor"; compact:true; tone:"ghost"; visible:preview.hasTask && !preview.running
+                                    iconName:root.inspectLastTask ? "calendar-days" : "activity"
+                                    hint:root.inspectLastTask ? "返回统计周历" : "查看最近任务概况"
+                                    onClicked:root.inspectLastTask=!root.inspectLastTask }
+                                AppButton { objectName:"taskCoverage"; compact:true; text:"任务详情与恢复"; iconName:"file-search"
+                                    visible:preview.hasTask; onClicked:coverageDialog.open() }
                                 CheckControl {
                                     visible: root.technicalDetails && logToggle.checked
                                     text: "跟随最新"; checked: logs.followTail
@@ -628,14 +843,46 @@ ApplicationWindow {
                                 }
                                 AppButton { visible:root.technicalDetails && logToggle.checked; iconName: "x"; compact: true; tone: "ghost"; hint: "清空技术明细"; onClicked: preview.clearLogs() }
                                 AppButton { objectName:"activityMode"; compact:true; tone:"ghost"
-                                    text:root.technicalDetails ? "返回任务动态" : "技术明细"
+                                    text:root.technicalDetails ? (root.showRecap ? "返回最近一期" : "返回任务动态") : "技术明细"
                                     iconName:root.technicalDetails ? "chevron-left" : "chevron-right"
                                     onClicked:{logToggle.checked=true;root.technicalDetails=!root.technicalDetails} }
                                 AppButton { id: logToggle; iconName: "chevron-down"; compact: true; tone: "ghost"; hint: checked ? "收起日志" : "展开日志"; checkable: true; checked: true; rotation: checked ? 0 : 180 }
                             }
+                            ListView {
+                                id:recap
+                                visible:root.showRecap && logToggle.checked && !root.technicalDetails
+                                Layout.fillHeight:true; Layout.fillWidth:true; Layout.leftMargin:root.inset; Layout.rightMargin:root.inset - 8
+                                clip:true; model:preview.latestReport.highlights || []
+                                ScrollBar.vertical:ScrollBar{width:6}
+                                delegate:AbstractButton {
+                                    id:highlight
+                                    required property var modelData
+                                    width:recap.width-14; height:48; padding:0; hoverEnabled:true
+                                    Accessible.name:modelData.title || ""
+                                    onClicked:root.showReview(preview.latestReport.path, modelData.uid)
+                                    background:Rectangle {
+                                        color:highlight.hovered ? Pearl.soft : Pearl.surface
+                                        Rectangle {width:parent.width; height:1; color:Pearl.line}
+                                    }
+                                    contentItem:Item {
+                                        RowLayout {
+                                            anchors.fill:parent; anchors.leftMargin:5; anchors.rightMargin:6; spacing:16
+                                            SmallLabel { text:(modelData.date||"").slice(5).replace("-","/"); Layout.preferredWidth:44 }
+                                            Rectangle {
+                                                implicitWidth:84;implicitHeight:24;radius:4
+                                                color:modelData.tier==="强行业相关"?Pearl.soft:modelData.tier==="人事任免"?Pearl.warm:Pearl.neutral
+                                                Text { anchors.centerIn:parent; text:modelData.tier || ""; color:Pearl.active; font.pixelSize:12; width:80; elide: Text.ElideRight;horizontalAlignment:Text.AlignHCenter }
+                                            }
+                                            Text { text:modelData.title || "";textFormat:Text.PlainText;font.pixelSize:14; color:Pearl.ink; elide:Text.ElideRight; Layout.fillWidth:true;Layout.minimumWidth:0; Layout.preferredWidth:0 }
+                                            SmallLabel { text:(modelData.agency||"").replace(/^中华人民共和国/,""); Layout.preferredWidth:162; elide:Text.ElideRight;horizontalAlignment:Text.AlignRight }
+                                            Icon { name:"chevron-right"; width:14; height:14; tint:Pearl.frame }
+                                        }
+                                    }
+                                }
+                            }
                             ActivityFeed {
-                                visible:logToggle.checked && !root.technicalDetails
-                                Layout.fillWidth:true; Layout.fillHeight:true; Layout.leftMargin:28; Layout.rightMargin:22; Layout.bottomMargin:7
+                                visible:!root.showRecap && logToggle.checked && !root.technicalDetails
+                                Layout.fillWidth:true; Layout.fillHeight:true; Layout.leftMargin:root.inset; Layout.rightMargin:root.inset - 8; Layout.bottomMargin:7
                                 onActionRequested:function(action) {
                                     if(action==="report" && preview.lastPdf) preview.openFile(preview.lastPdf)
                                     else if(action==="coverage" && preview.hasTask) coverageDialog.open()
@@ -708,7 +955,7 @@ ApplicationWindow {
                             topInset: 0; bottomInset: 0; leftInset: 0; rightInset: 0
                             currentIndex: root.siteMapMode ? 0 : 1
                             onCurrentIndexChanged: root.siteMapMode = currentIndex === 0
-                            background: Rectangle { radius: 6; color: Pearl.soft }
+                            background: Rectangle { radius: 6; color: Pearl.paper }
                             SegmentTab { objectName: "mapViewTab"; text: "地图"; height: siteMode.availableHeight }
                             SegmentTab { objectName: "listViewTab"; text: "列表"; height: siteMode.availableHeight }
                         }
@@ -723,10 +970,16 @@ ApplicationWindow {
                         SmallLabel { text: "已选择 " + sources.selectedCount + " / " + sources.total }
                     }
                     Separator {}
-                    SiteMapView {
+                    Item {
+                        id:siteMapHost
                         Layout.fillWidth: true; Layout.fillHeight: true
-                        visible: root.siteMapMode; reducedMotion: root.reducedMotion
-                        query: manageSearch.text
+                        visible:root.siteMapMode
+                        SiteMapView {
+                            parent:home.visible && !home.hasReport ? home.initialMap : siteMapHost
+                            anchors.fill:parent;reducedMotion:root.reducedMotion
+                            query:root.page===1 ? manageSearch.text : ""
+                            onInspect:function(name){siteInspector.present(name)}
+                        }
                     }
                     RowLayout {
                         visible: !root.siteMapMode
@@ -734,8 +987,8 @@ ApplicationWindow {
                         SmallLabel { text: "站点名称"; Layout.fillWidth: true }
                         SmallLabel { text: "地区"; Layout.preferredWidth: 42 }
                         SmallLabel { text: "栏目数"; Layout.preferredWidth: 54 }
-                        SmallLabel { text: "配置状态"; Layout.preferredWidth: 92 }
-                        SmallLabel { text: "操作"; Layout.preferredWidth: 32 }
+                        SmallLabel { text: preview.running?"本次采集":preview.siteProgress.archived?"本期归档":"最近任务"; Layout.preferredWidth: 126 }
+                        SmallLabel { text: "操作"; Layout.preferredWidth: 68 }
                     }
                     ListView {
                         id: manageList; objectName: "manageList"
@@ -759,9 +1012,15 @@ ApplicationWindow {
                                 }
                                 SmallLabel { text: region; Layout.preferredWidth: 42 }
                                 SmallLabel { text: channels; Layout.preferredWidth: 54 }
-                                SmallLabel { text: "配置已载入"; color: Pearl.muted; Layout.preferredWidth: 92 }
+                                SmallLabel {
+                                    readonly property var result:preview.siteProgress.sites[siteName]
+                                    text:result ? result.label+" · "+result.hits+" 条" : "暂无采集记录"
+                                    color:result && ["partial","failed"].includes(result.status) ? "#975923" : Pearl.muted
+                                    Layout.preferredWidth:126
+                                }
                                 RowLayout {
-                                    Layout.preferredWidth: 32
+                                    Layout.preferredWidth: 68
+                                    AppButton {objectName:"siteDetails"+siteId;iconName:"file-search";tone:"ghost";compact:true;hint:"栏目与核查记录";onClicked:siteInspector.present(siteName)}
                                     AppButton { iconName: "arrow-up-right"; tone: "ghost"; compact: true; hint: "在浏览器打开网站"; onClicked: preview.openSite(siteUrl) }
                                 }
                             }
@@ -771,16 +1030,33 @@ ApplicationWindow {
                     }
                 }
 
+                LibraryPane {
+                    id:library
+                    onOpenMatch:function(path,uid,edition,word){root.showReview(path,uid,"",null,{edition:edition,word:word})}
+                    anchors.fill:parent
+                    visible:root.page===2 && !preview.isDemo && !showReports
+                    onReview:function(path,uid) { root.showReview(path,uid) }
+                }
                 ColumnLayout {
                     anchors { fill: parent; margins: 30 }
-                    opacity: root.page === 2 ? 1 : 0
+                    opacity: root.page === 2 && (preview.isDemo || library.showReports) ? 1 : 0
                     visible: opacity > 0
                     enabled: root.page === 2
                     Behavior on opacity { NumberAnimation { duration: root.reducedMotion ? 0 : 170 } }
                     spacing: 20
                     RowLayout {
                         Layout.fillWidth: true
-                        Text { text: "本地 PDF 报告"; color: Pearl.ink; font.pixelSize: 16; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        AppButton { visible:!preview.isDemo; iconName:"chevron-left"; text:"返回文件库"; tone:"ghost"; onClicked:library.showReports=false }
+                        Text { text: "本地周报"; color: Pearl.ink; font.pixelSize: 16; font.weight: Font.DemiBold; Layout.fillWidth: true }
+                        AppButton {
+                            visible:preview.archive.content.pairs.length>0; enabled:!preview.running
+                            iconName:"git-compare";hint:"同周期对照";onClicked:root.comparing=true
+                        }
+                        Field {
+                            id: historySearch; objectName: "historySearch"; Layout.preferredWidth: 304
+                            placeholderText: "按标题、部门、摘要或日期搜索"
+                            onTextChanged: reportModel.query = text
+                        }
                         AppButton { iconName: "refresh-cw"; hint: "刷新报告列表"; tone: "ghost"; onClicked: preview.refreshReports() }
                         AppButton { text: "打开输出目录"; iconName: "folder-open"; onClicked: preview.openFile(preview.outputPath) }
                     }
@@ -793,7 +1069,8 @@ ApplicationWindow {
                         delegate: Rectangle {
                             required property string reportName; required property string reportPath
                             required property string reportDate; required property string reportSize
-                            width: reportList.width; height: 78; radius: 6; color: Pearl.soft; border.width: 1; border.color: Pearl.line
+                            required property bool reviewable; required property bool revision
+                            width: reportList.width-12; height: 78; radius: 6; color: Pearl.surface; border.width: 1; border.color: Pearl.line
                             RowLayout {
                                 anchors { fill: parent; leftMargin: 20; rightMargin: 16 }
                                 spacing: 18
@@ -801,70 +1078,93 @@ ApplicationWindow {
                                 ColumnLayout {
                                     Layout.fillWidth: true; spacing: 7
                                     Text { text: reportName; color: Pearl.ink; font.pixelSize: 14; Layout.fillWidth: true; elide: Text.ElideRight }
-                                    SmallLabel { text: reportDate + "  ·  " + reportSize; font.pixelSize: 11 }
+                                    SmallLabel { text: (revision ? "人工修订  ·  " : "") + reportDate + "  ·  " + reportSize; font.pixelSize: 11 }
                                 }
+                                AppButton { visible:reviewable; enabled:!preview.running; iconName:"history"; text:"任务回顾"; onClicked:root.showReview(reportPath,-1,historySearch.text) }
                                 AppButton { iconName: "external-link"; text: "打开 PDF"; onClicked: preview.openFile(reportPath) }
                             }
                         }
                         ColumnLayout {
                             anchors.centerIn: parent; spacing: 15; visible: reportList.count === 0
                             Icon { name: "file-text"; width: 42; height: 42; tint: Pearl.muted; Layout.alignment: Qt.AlignHCenter }
-                            Text { text: "暂无本地报告"; font.pixelSize: 16; color: Pearl.ink; Layout.alignment: Qt.AlignHCenter }
+                            Text { text: historySearch.text ? "没有匹配的报告" : "暂无本地报告"; font.pixelSize: 16; color: Pearl.ink; Layout.alignment: Qt.AlignHCenter }
                         }
                     }
                 }
 
                 ColumnLayout {
-                    anchors { fill: parent; margins: 30 }
-                    opacity: root.page === 3 ? 1 : 0
-                    visible: opacity > 0
-                    enabled: root.page === 3
-                    Behavior on opacity { NumberAnimation { duration: root.reducedMotion ? 0 : 170 } }
-                    spacing: 22
-                    Text { text: "外观与交互"; color: Pearl.ink; font.pixelSize: 16; font.weight: Font.DemiBold }
-                    RowLayout {
-                        visible: !!root.updates; Layout.fillWidth: true
-                        SmallLabel { text: "软件与站点配置"; Layout.fillWidth: true }
-                        AppButton { objectName: "checkUpdates"; iconName: "refresh-cw"; compact: true; hint: "检查更新"
-                            onClicked: { updateDialog.open(); root.updates.check() } }
+                    anchors { fill:parent; topMargin:24; bottomMargin:24; leftMargin:gutter; rightMargin:gutter }
+                    readonly property int gutter:Math.max(36,(pages.width-810)/2)
+                    visible:root.page===3
+                    spacing:0
+                    component GroupTitle:DeskText {
+                        font.pixelSize:20; font.weight:Font.DemiBold; Layout.preferredHeight:54
+                    }
+                    component Preference:RowLayout {
+                        required property string title
+                        required property string glyph
+                        Layout.fillWidth:true; Layout.preferredHeight:58; Layout.fillHeight:false; spacing:12
+                        Icon {name:parent.glyph;tint:Pearl.muted;Layout.preferredWidth:17;Layout.preferredHeight:17}
+                        DeskText {text:parent.title; Layout.fillWidth:true; font.pixelSize:14}
+                    }
+                    GroupTitle {text:"采集与存储"}
+                    Preference {
+                        title:"模型复判";glyph:"sparkles"
+                        DeskText {text:llmEnabled.checked ? modelBox.currentText || "已启用" : "未启用";muted:true;Layout.maximumWidth:300}
+                        AppButton {
+                            objectName:"configureModel";iconName:"settings-2";text:"接口配置";compact:true
+                            enabled:!preview.running && !reportReview.busy
+                            onClicked:{
+                                root.navigate(0)
+                                root.drawer="model"
+                                Qt.callLater(function(){configScroll.contentItem.contentY=0;if (apiUrl.enabled) apiUrl.forceActiveFocus()})
+                            }
+                        }
                     }
                     Separator {}
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.preferredHeight: 46
-                        SmallLabel { text: "外观"; Layout.fillWidth: true; font.pixelSize: 13 }
-                        Text { text: "珍珠灰 · 雾玫瑰"; color: Pearl.ink; font.pixelSize: 13 }
-                        Rectangle { width: 22; height: 22; radius: 5; color: Pearl.accent }
+                    Preference {
+                        title:"周报目录";glyph:"folder-open"
+                        DeskText {text:preview.outputPath.split(/[\\/]/).filter(Boolean).pop() || preview.outputPath;muted:true;Layout.maximumWidth:300}
+                        AppButton {iconName:"external-link";hint:"打开目录";tone:"ghost";compact:true;onClicked:preview.openFile(preview.outputPath)}
+                        AppButton {iconName:"folder-open";text:"更改目录";compact:true;enabled:!preview.running;onClicked:preview.chooseOutput()}
                     }
                     Separator {}
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.preferredHeight: 46
-                        SmallLabel { text: "减少动态效果"; Layout.fillWidth: true; font.pixelSize: 13 }
-                        Toggle { objectName: "reducedMotion"; checked: root.reducedMotion; onClicked: root.reducedMotion = checked; Accessible.name: "减少动态效果" }
+                    Preference {
+                        visible:!!root.updates;title:"软件与站点配置";glyph:"refresh-cw"
+                        AppButton {objectName:"checkUpdates";iconName:"refresh-cw";compact:true;text:"检查更新"
+                            onClicked:{ updateDialog.open();root.updates.check() }}
+                    }
+                    GroupTitle {text:"外观与交互";Layout.topMargin:12}
+                    Preference {
+                        title:"界面配色";glyph:"layout-dashboard"
+                        DeskText {text:"墨白 · 陶土";muted:true}
+                        Rectangle {width:17;height:17;radius:4;color:Pearl.ink}
+                        Rectangle {width:17;height:17;radius:4;color:Pearl.accent;Layout.leftMargin:-7}
                     }
                     Separator {}
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.preferredHeight: 46
-                        SmallLabel { text: "启动动画"; Layout.fillWidth: true; font.pixelSize: 13 }
-                        AppButton { text: "重新播放"; iconName: "rotate-ccw"; enabled:!preview.running; onClicked: root.replayIntro() }
+                    Preference {
+                        title:"启动动画";glyph:"play"
+                        CheckControl {visible:!preview.isDemo; enabled:!root.reducedMotion; text:"每次启动时播放"; checked:root.alwaysIntro
+                            onClicked:{root.alwaysIntro=checked;root.queueSave()}}
+                        AppButton {text:"重新播放";compact:true;iconName:"rotate-ccw";enabled:!preview.running && !root.reducedMotion;onClicked:root.replayIntro()}
                     }
                     Separator {}
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.preferredHeight: 46
-                        SmallLabel { text: "运行模式"; Layout.fillWidth: true; font.pixelSize: 13 }
-                        Text { text: preview.isDemo ? "离线界面预览" : "真实采集"; color: Pearl.accent; font.pixelSize: 13 }
+                    Preference {
+                        title:"减少动态效果";glyph:"activity"
+                        Toggle {objectName:"reducedMotion";checked:root.reducedMotion;onClicked:root.reducedMotion=checked;Accessible.name:"减少动态效果"}
                     }
                     Separator {}
-                    RowLayout {
-                        Layout.fillWidth: true; Layout.preferredHeight: 46
-                        SmallLabel { text: "减少透明效果"; Layout.fillWidth: true; font.pixelSize: 13 }
-                        Toggle { objectName: "reducedTransparency"; checked: root.reducedTransparency; onClicked: root.reducedTransparency = checked; Accessible.name: "减少透明效果" }
+                    Preference {
+                        title:"减少透明效果";glyph:"columns-2"
+                        Toggle {objectName:"reducedTransparency";checked:root.reducedTransparency;onClicked:root.reducedTransparency=checked;Accessible.name:"减少透明效果"}
                     }
-                    Item { Layout.fillHeight: true }
-                    Text { text: "Policy Weekly · " + preview.buildLabel; color: Pearl.muted; font.pixelSize: 11 }
+                    Item {Layout.fillHeight:true}
+                    DeskText {text:"Policy Weekly  ·  "+preview.buildLabel+(preview.isDemo?"  ·  离线界面预览":"  ·  真实采集");muted:true}
                 }
             }
-            Separator {}
+            Separator {visible:root.page===0}
             RowLayout {
+                visible:root.page===0
                 Layout.fillWidth: true; Layout.preferredHeight: 30; Layout.leftMargin: 28; Layout.rightMargin: 26
                 spacing: 7
                 Icon { name: "shield-check"; width: 12; height: 12; tint: Pearl.muted }
@@ -891,6 +1191,30 @@ ApplicationWindow {
         onAccepted: preview.testModel(root.currentOptions())
     }
 
+    SiteInspector {
+        id:siteInspector
+        onReview:function(path,uid,query) {root.showReview(path,uid,query)}
+        onRecovery:function(name) {coverageDialog.expandedSource=name;coverageDialog.open()}
+    }
+    Dialog {
+        id:resumeDialog;objectName:"resumeModelDialog";modal:true;anchors.centerIn:parent
+        width:484;padding:24;property string message:""
+        background:Rectangle {color:Pearl.surface;radius:8;border.color:Pearl.line}
+        contentItem:ColumnLayout {
+            spacing:18
+            DeskText {text:"恢复任务并调用模型？";headline:true}
+            DeskText {text:resumeDialog.message;Layout.fillWidth:true;Layout.minimumWidth:0;Layout.preferredWidth:0
+                lineHeight:1.4;wrapMode:Text.WrapAnywhere}
+            RowLayout {
+                Layout.fillWidth:true
+                Item {Layout.fillWidth:true}
+                AppButton {objectName:"cancelResume";text:"取消";onClicked:resumeDialog.reject()}
+                AppButton {objectName:"approveResume";iconName:"refresh-cw";text:"确认恢复";tone:"primary";onClicked:resumeDialog.accept()}
+            }
+        }
+        onRejected:preview.confirmResume(false)
+        onAccepted:preview.confirmResume(true)
+    }
     Dialog {
         id: coverageDialog; objectName: "coverageDialog"
         anchors.centerIn: parent; width: Math.min(root.width - 80, 850); height: Math.min(root.height - 80, 620)
@@ -900,6 +1224,13 @@ ApplicationWindow {
             AppButton { text: "关闭"; iconName: "x"; anchors.right: parent.right; anchors.rightMargin: 16; anchors.verticalCenter: parent.verticalCenter; onClicked: coverageDialog.close() }
         }
         property string expandedSource: ""
+        function resume(mode) {
+            close()
+            root.navigate(0)
+            const choices=root.currentOptions()
+            preview.saveConfig(choices)
+            preview.resumeTask(mode,Object.assign({},choices,{rules_only:scanMode.currentIndex===0}))
+        }
         contentItem: ColumnLayout {
             spacing: 12
             Text { text: preview.coverageText; Layout.fillWidth: true; wrapMode: Text.Wrap; color: Pearl.ink }
@@ -907,12 +1238,12 @@ ApplicationWindow {
                 AppButton {
                     objectName: "resumeTask"; text: "继续／补采失败项"; iconName: "refresh-cw"
                     enabled: !preview.running && !preview.modelTesting && !preview.modelsLoading && preview.hasTask
-                    onClicked: { preview.resumeTask("resume", root.currentOptions()); coverageDialog.close() }
+                    onClicked:coverageDialog.resume("resume")
                 }
                 AppButton {
                     objectName: "retryModelFailures"; text: "仅重试模型"; iconName: "sparkles"
                     enabled: !preview.running && !preview.modelTesting && !preview.modelsLoading && preview.hasTask
-                    onClicked: { preview.resumeTask("llm", root.currentOptions()); coverageDialog.close() }
+                    onClicked:coverageDialog.resume("llm")
                 }
                 AppButton {
                     objectName: "freshCheck"; text: "重新核验所选站点"; iconName: "refresh-cw"
@@ -1024,7 +1355,7 @@ ApplicationWindow {
         anchors.fill: parent
         visible: root.booting; z: 10
         progress: root.introProgress
-        brandTarget:brandTitle
+        brandTarget:mainNavigation.brand
         onSkipRequested: root.finishIntro()
     }
     Rectangle {
@@ -1033,10 +1364,10 @@ ApplicationWindow {
         width: Math.min(toastLabel.implicitWidth + 40, root.width - 80)
         height: 44; radius: 7
         color: Pearl.soft; border.width: 1; border.color: Pearl.muted
-        opacity: root.toastShown ? 1 : 0
+        opacity: root.toastShown || (root.reviewing && reportReview.busy) ? 1 : 0
         visible: opacity > 0
         z: 20
         Behavior on opacity { NumberAnimation { duration: 160 } }
-        Text { id: toastLabel; anchors.centerIn: parent; text: root.toastText; font.pixelSize: 12; color: Pearl.ink; width: Math.min(implicitWidth, parent.width - 30); elide: Text.ElideRight }
+        DeskText { id: toastLabel; anchors.centerIn: parent; text: root.reviewing && reportReview.busy ? reportReview.activity : root.toastText; font.pixelSize: 12; width: Math.min(implicitWidth, parent.width - 30) }
     }
 }

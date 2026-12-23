@@ -8,6 +8,7 @@ import math
 import os
 import queue
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,8 @@ from PySide6.QtWidgets import QFileDialog
 from ui_preview import APP_DIR, ROOT, Workspace
 from .task_state import TaskState
 from .llm_transport import access_diagnostic
+from .review import report_period, read_records
+from .archive import catalogue
 
 
 PROGRESS_PREFIX = "@@GOV_PROGRESS "
@@ -33,6 +36,7 @@ DEFAULTS = {
     "openai_base_url": "", "openai_api_key": "", "openai_model": "",
     "use_llm": True, "download_attachments": False, "browser_fallback": True,
     "date_review_budget": None,
+    "intro_seen": False, "always_intro": False,
     "strict_mode": True, "verify_ssl": True, "allow_rule_fallback": False,
     "sleep_seconds": 0.5, "reduced_motion": False, "reduced_transparency": False,
 }
@@ -139,6 +143,7 @@ class DesktopController(Workspace):
     def __init__(self, sources, store: SettingsStore | None = None, resource_dir: Path = ROOT, *, enable_updates=False):
         super().__init__(sources)
         self.store = store or SettingsStore()
+        self.archive.configure(self.store.path.parent)
         self.resource_dir = resource_dir
         self.config = {**DEFAULTS, **self.store.load()}
         self.config["download_attachments"] = False
@@ -184,6 +189,7 @@ class DesktopController(Workspace):
         self._site_errors = {}
         self._attachment_errors = 0
         self._resume_request = None
+        self._resume_confirmation = None
         self._refresh_coverage()
         self.timer = QTimer(self)
         self.timer.setInterval(100)
@@ -225,6 +231,8 @@ class DesktopController(Workspace):
             if key in data:
                 result[key] = str(data[key])
         result["output_root"] = self._output
+        if self._task_path and Path(self._task_path).is_file():
+            result["last_task_path"] = self._task_path
         result["model_options"] = list(self._model_options)
         result["selected_sources"] = [row["siteName"] for row in self.sources.rows if row["selected"]]
         return result
@@ -341,20 +349,65 @@ class DesktopController(Workspace):
     def resumeTask(self, mode, options):
         if self._running or self._model_testing or self._models_loading or mode not in {"resume", "failed", "llm"}:
             return
+        self._resume_confirmation = None
         try:
             if not self._task_path or not Path(self._task_path).is_file():
                 raise ValueError("没有可恢复的任务")
-            meta = TaskState(self._task_path).get("meta", "", "task")
+            task = TaskState(self._task_path)
+            meta = task.get("meta", "", "task")
             if not meta:
                 raise ValueError("任务记录尚未建立，请重新开始")
-            config = dict(options)
-            config.update(strict_mode=meta["strict"], use_llm=meta["use_llm"], allow_rule_fallback=meta["allow_rule_fallback"])
-            if mode == "llm" and not config["use_llm"]:
-                raise ValueError("原任务未启用模型，没有待重试的模型判断")
-            self._resume_request = (self._task_path, mode, meta)
-            self.start(meta["start_date"], meta["end_date"], config)
-        except (OSError, ValueError, KeyError, TypeError):
+            config = self._options(options)
+            if mode == "llm" and not meta["use_llm"]:
+                self.toast.emit("原任务未启用模型，没有待重试的模型判断")
+                return
+            if meta["use_llm"]:
+                if not all(config[k] for k in ("openai_base_url","openai_model","openai_api_key")):
+                    self.toast.emit("原任务启用了模型，请先补全模型配置，或新建仅规则任务")
+                    return
+                endpoint = urlsplit(normalize_api_url(config["openai_base_url"])).hostname
+                limit = meta.get("date_review_budget")
+                used = (task.get("budget", "", "date_requests") or {}).get("used", 0)
+                budget = "不限" if limit is None else f"{limit} 次"
+                warning = ""
+                if not config["use_llm"] or options.get("rules_only"):
+                    warning = "当前未启用模型，恢复原任务将仅为本次启用。\n"
+                if limit != config["date_review_budget"]:
+                    warning += "日期复核额度与当前设置不同，恢复时沿用原任务额度。\n"
+                message = (f"{meta['start_date']} 至 {meta['end_date']}   ·   {len(meta['sources'])} 个站点\n"
+                           f"{endpoint}   /   {config['openai_model']}\n"
+                           f"原任务日期复核上限：{budget}，累计已用 {used} 次。\n\n"
+                           f"{warning}内容复判不受日期额度限制。继续会向所选服务发送待核内容，"
+                           "可能产生 API 费用，不会更改当前采集偏好。")
+                self._resume_confirmation = (self._task_path, mode, meta, config)
+                self.resumeModelRequested.emit(message)
+                return
+            self._resume(self._task_path, mode, meta, config)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
             self.toast.emit("无法恢复该任务，记录可能缺失或损坏，请新建任务")
+
+    @Slot(bool)
+    def confirmResume(self, accept):
+        pending, self._resume_confirmation = self._resume_confirmation, None
+        if not accept or not pending or self._running:
+            return
+        path, mode, meta, config = pending
+        try:
+            if (path != self._task_path or not Path(path).is_file() or
+                    TaskState(path).get("meta", "", "task") != meta):
+                self.toast.emit("任务记录已改变，请重新确认")
+                return
+            self._resume(path, mode, meta, config)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+            self.toast.emit("未能恢复原任务，请检查任务记录")
+
+    def _resume(self, path, mode, meta, config):
+        config.update(strict_mode=meta["strict"], use_llm=meta["use_llm"],
+                      allow_rule_fallback=meta["allow_rule_fallback"],
+                      date_review_budget=meta.get("date_review_budget"))
+        self._resume_request = (path, mode, meta)
+        try:
+            self.start(meta["start_date"], meta["end_date"], config)
         finally:
             self._resume_request = None
 
@@ -374,20 +427,56 @@ class DesktopController(Workspace):
         self._scan_request += 1
         request = self._scan_request
         output = Path(self._output)
+        runtime = self.store.path.parent / "runtime"
+        checkpoint = self._task_path
         def scan():
             rows = []
             try:
                 for path in output.rglob("*.pdf") if output.is_dir() else []:
+                    if "attachments" in path.parts or any(p.startswith(".review-") for p in path.parts):
+                        continue
                     try:
                         stat = path.stat()
+                        reviewable = bool(report_period(path) and (path.parent / "data.json").is_file())
+                        search = ""
+                        records = []
+                        highlights = []
+                        fingerprint = ""
+                        if reviewable:
+                            try:
+                                records = read_records(path.parent)
+                                fingerprint = ":".join(str(p.stat().st_mtime_ns) if p.exists() else "-"
+                                    for p in (path.parent / f for f in ("data.json", "runtime_summary.json",
+                                              "coverage_summary.json", "rejected_candidates.json")))
+                                search = " ".join(str(r.get(key, "")) for r in records
+                                                  for key in ("title", "source_name", "related_directions", "summary"))
+                                seen = set()
+                                for i, r in enumerate(records):
+                                    key = (r.get("title", ""), r.get("source_name", ""), r.get("publish_date", ""))
+                                    if key in seen:
+                                        continue
+                                    seen.add(key)
+                                    highlights.append(dict(title=key[0], agency=key[1], date=key[2], uid=i,
+                                                           tier=r.get("policy_tier") or r.get("category", "")))
+                                    if len(highlights) == 12:
+                                        break
+                            except (OSError, ValueError, TypeError, AttributeError):
+                                reviewable = False
+                                highlights = []
                         rows.append(dict(reportName=path.stem, reportPath=str(path),
+                                         records=records if reviewable else [], fingerprint=fingerprint,
+                                         reviewable=reviewable, revision=(path.parent / "review_log.json").is_file(),
+                                         reportSearch=search, highlights=highlights,
                                          reportDate=dt.datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M"),
                                          reportSize=f"{stat.st_size / 1024:.0f} KB", modified=stat.st_mtime))
                     except OSError:
                         continue
                 rows.sort(key=lambda row: row["modified"], reverse=True)
-                self.events.put(("reports", request, rows))
-            except OSError as error:
+                snapshot = catalogue(rows, runtime=runtime, checkpoint=checkpoint)
+                for row in rows:
+                    row.pop("records", None)
+                self.events.put(("reports", request, (rows, snapshot)))
+            except (OSError, TypeError, ValueError, AttributeError) as error:
                 self.events.put(("report_error", request, str(error)))
         threading.Thread(target=scan, daemon=True).start()
 
@@ -407,7 +496,8 @@ class DesktopController(Workspace):
                 selected = [row for row in self.sources.rows if row["siteName"] in names]
             if not selected:
                 raise ValueError("请至少选择一个采集站点")
-            if config["use_llm"]:
+            rules_only = not self._resume_request and bool((options or {}).get("rules_only"))
+            if config["use_llm"] and not rules_only:
                 config["openai_base_url"] = normalize_api_url(config["openai_base_url"])
                 if not config["openai_api_key"]:
                     raise ValueError("请填写 API Key，或关闭大模型后按规则运行")
@@ -423,7 +513,13 @@ class DesktopController(Workspace):
                                                   allow_unicode=True, sort_keys=False), encoding="utf-8")
             out_root = Path(self._output)
             out_root.mkdir(parents=True, exist_ok=True)
-            self.saveConfig({**config, "start_date": start_date, "end_date": end_date})
+            if self._resume_request:
+                self._known_secrets.add(config.get("openai_api_key", ""))
+            else:
+                self._resume_confirmation = None
+                self.saveConfig({**config, "start_date": start_date, "end_date": end_date})
+            if rules_only:
+                config["use_llm"] = False
             command = [sys.executable]
             command += ["--run-cli"] if getattr(sys, "frozen", False) else ["-u", str(ROOT / "main.py")]
             command += ["--start-date", start_date, "--end-date", end_date, "--output-root", str(out_root),
@@ -472,8 +568,6 @@ class DesktopController(Workspace):
             return
         self.process = process
         self._task_path = str(task_path)
-        self.config["last_task_path"] = self._task_path
-        self.saveConfig({})
         self._coverage = {}
         if task_path.is_file():
             self._refresh_coverage()
@@ -496,6 +590,7 @@ class DesktopController(Workspace):
         self._site_errors.clear()
         self._attachment_errors = 0
         self.activity.clear()
+        self.siteProgressChanged.emit()
         self.activity.put("start", "started", "已开始整理本期周报",
                           f"{start_date} 至 {end_date}，共选择 {len(selected)} 个站点")
         self.add_log("START", f"任务开始  {start_date} 至 {end_date} · {len(selected)} 个站点")
@@ -532,7 +627,9 @@ class DesktopController(Workspace):
         if kind in {"task_ready", "coverage"}:
             self._coverage = event.get("summary", {})
             if kind == "task_ready":
-                self._task_path = event.get("path", self._task_path)
+                # Write only after the CLI has successfully initialized its checkpoint.
+                # Mutating self.config here would bypass saveConfig's change detection.
+                self.saveConfig({})
         elif kind == "source_started":
             self._current = str(event.get("source", ""))
             self._site_hits[self._current] = 0
@@ -543,13 +640,15 @@ class DesktopController(Workspace):
             self._pages += 1
             self._phase = "详情提取" if event.get("kind") == "detail" else "栏目与列表"
         elif kind == "stage_started":
-            labels = {"list": "栏目与列表", "detail": "详情提取", "llm": "模型判断", "attachment": "附件下载"}
+            labels = {"list": "栏目与列表", "list_parse": "识别列表", "detail": "详情提取", "llm": "模型判断", "attachment": "附件下载"}
             self._phase = labels.get(event.get("kind"), "采集中")
             self._current = str(event.get("source", self._current))
             self._current_column = str(event.get("column") or event.get("url") or "")
             if self._current:
                 self._active_sources[self._current] = self._phase
         elif kind == "stage_finished":
+            if event.get("date_budget_skipped"):
+                return
             stage = self._stage_stats.setdefault(event.get("kind"), {"count": 0, "seconds": 0, "cache_hits": 0, "errors": 0})
             stage["count"] += 1
             stage["seconds"] += max(0, float(event.get("seconds", 0)))
@@ -593,7 +692,7 @@ class DesktopController(Workspace):
                 self._errors += 1
                 self._attachment_errors += 1
                 self.activity.put("attachments", "warning", "部分附件未下载",
-                                  f"有 {self._attachment_errors} 次下载失败，不影响已生成的 PDF。", "debug")
+                                  f"有 {self._attachment_errors} 次下载失败，周报仍保留附件链接。", "debug")
             else:
                 stage = event.get("kind", "source")
                 group = "candidate" if stage in {"llm","detail"} else stage
@@ -619,12 +718,14 @@ class DesktopController(Workspace):
                 self.add_log("DONE", "PDF 已生成，可立即打开")
                 self.refreshReports()
         elif kind == "attachments_started":
-            self._state = "PDF 已生成，下载附件中"
+            self._state = "正在下载附件"
             self._phase = "附件下载"
-            self.activity.put("attachments", "working", "正在检查并下载附件", "周报 PDF 已经可以打开")
+            self.activity.put("attachments", "working", "正在检查并下载附件", "完成后一起保存本期报告")
         elif kind == "completed":
             self._completed_payload = event
             self._hits = int(event.get("record_count", self._hits))
+        if kind in {"task_ready", "coverage", "source_started", "record_included", "source_finished"}:
+            self.siteProgressChanged.emit()
         self.changed.emit()
 
     def _show_site_activity(self, name):
@@ -685,7 +786,9 @@ class DesktopController(Workspace):
                     self.toast.emit("获取模型失败，详情见技术明细")
                 self.modelsChanged.emit()
             elif kind == "reports" and token == self._scan_request:
-                self.reports.replace(value)
+                rows, snapshot = value
+                self.reports.replace(rows)
+                self.archive.replace(snapshot)
             elif kind == "report_error" and token == self._scan_request:
                 self.add_log("WARN", f"报告列表读取失败：{value}")
                 self.activity.put("report-list", "warning", "未能读取历史报告", "请检查输出目录是否可访问。", "debug")
@@ -714,12 +817,35 @@ class DesktopController(Workspace):
                 self._elapsed_seconds = seconds
                 self.changed.emit()
 
+    def _recover_interrupted_export(self):
+        if not self._task_path:
+            return
+        from .task_state import task_lock
+        try:
+            with task_lock(Path(self._task_path)):
+                meta = TaskState(self._task_path).get("meta", "", "task")
+                if not meta or not meta.get("output_dir"):
+                    return
+                folder = Path(meta["output_dir"])
+                if not any(folder.glob(".review-publish-*/pending.json")):
+                    return
+                from .date_utils import resolve_date_range
+                from .report import recover_publication
+                start,end = resolve_date_range(start_date=meta["start_date"],end_date=meta["end_date"])
+                recover_publication(folder,start,end)
+                self.refreshReports()
+        except (KeyError, TypeError, OSError, ValueError, sqlite3.Error):
+            self.add_log("WARN","未能完全恢复上一次导出，请关闭占用文件后继续任务。")
+
     def _finish(self, code):
         self._refresh_coverage()
         was_stopping = self._stopping
+        if was_stopping or code:
+            self._recover_interrupted_export()
         self._elapsed_seconds = time.monotonic() - self._started_at
         self._running = False
         self._active_sources = {}
+        self.siteProgressChanged.emit()
         self._stopping = False
         payload = self._completed_payload or {}
         pdf = Path(payload.get("paths", {}).get("pdf", ""))
@@ -740,9 +866,15 @@ class DesktopController(Workspace):
             if incomplete or self._errors:
                 self.activity.put("end", "warning", "本次采集有待核查项",
                                   "报告已生成，可查看站点覆盖情况和未完成的项目。", "coverage" if self.hasTask else "debug")
+            uncertain = self._coverage.get("counts",{}).get("unjudged",0)
+            if uncertain:
+                self.activity.put("undecided", "warning", f"{uncertain} 条规则未定",
+                                  "未启用模型，这些候选可在任务回顾中核查。","report")
             self.add_log("DONE", f"已生成 PDF：{self._last_pdf}")
             self.toast.emit("PDF 报告已生成")
             self.refreshReports()
+            if not self._closing:
+                self.reportCompleted.emit(self._last_pdf)
         else:
             self._state = "任务失败"
             self._phase = "请查看技术明细"

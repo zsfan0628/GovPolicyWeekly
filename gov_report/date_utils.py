@@ -57,33 +57,32 @@ def in_range(dt: datetime | None, start: datetime, end: datetime) -> bool:
 
 
 _DATE_PATTERNS = [
-    re.compile(r"(?P<y>20\d{2})[-/.年](?P<m>\d{1,2})[-/.月](?P<d>\d{1,2})日?"),
-    re.compile(r"(?P<y>20\d{2})(?P<m>\d{2})(?P<d>\d{2})"),
+    re.compile(r"(?<!\d)(?P<y>(?:19|20)\d{2})[-/.年](?P<m>\d{1,2})[-/.月](?P<d>\d{1,2})(?!\d)日?"),
+    re.compile(r"(?<!\d)(?P<y>(?:19|20)\d{2})(?P<m>0[1-9]|1[0-2])(?P<d>0[1-9]|[12]\d|3[01])(?!\d)"),
 ]
 
 
 def parse_cn_date(text: str | None) -> datetime | None:
-    """从中文政府网站标题、父节点文本、URL 中提取日期。"""
+    """从中文政府网站标题、父节点文本、URL 中提取日期（支持 1949–2100 年）。"""
     if not text:
         return None
     text = str(text)
     for pat in _DATE_PATTERNS:
-        m = pat.search(text)
-        if not m:
-            continue
-        try:
-            y = int(m.group("y"))
-            mon = int(m.group("m"))
-            d = int(m.group("d"))
-            return datetime(y, mon, d, tzinfo=TZ)
-        except ValueError:
-            pass
+        for m in pat.finditer(text):
+            try:
+                y = int(m.group("y"))
+                mon = int(m.group("m"))
+                d = int(m.group("d"))
+                if 1949 <= y <= 2100:
+                    return datetime(y, mon, d, tzinfo=TZ)
+            except ValueError:
+                continue
 
-    # 兜底：dateutil 对部分英文/数字日期有用，但避免把纯数字编号误识别为日期。
-    if re.search(r"20\d{2}", text):
+    # 兜底：dateutil 对部分英文格式日期有用，但要求存在分隔符，避免把纯年份或编号误判为 1 月 1 日。
+    if re.search(r"(?:19|20)\d{2}[-/.]", text):
         try:
             parsed = dt_parser.parse(text, fuzzy=True, default=datetime(2000, 1, 1))
-            if 2000 <= parsed.year <= 2100:
+            if 1949 <= parsed.year <= 2100:
                 return parsed.replace(tzinfo=TZ)
         except Exception:
             return None

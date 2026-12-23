@@ -9,7 +9,7 @@ import time
 import traceback
 from collections import deque
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
@@ -17,16 +17,50 @@ from typing import Callable, Iterable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from .classifier import classify, contains_any, make_summary, extract_change_points, looks_like_project_eia_publicity
+from .classifier import (looks_like_personnel, looks_like_news_or_meeting, looks_like_procurement_or_hiring,
+                         detect_official_document_type)
 from .cache import ArticleCache
 from .crawl_issues import NonHtmlContent, failure_details
 from .llm_classifier import DateRequestBudget, LLMClassifier, reviewable_date
 from .date_utils import fmt_date, in_range, parse_cn_date
+from .evidence import document_facts, personnel_summary
 from .http import HttpClient, sanitize_filename
 from .metrics import RunMetrics
-from .pagination import DateWindow
-from .parser import (Article, LinkItem, is_attachment_url, has_document_headline, discover_channel_urls, extract_article, extract_links,
+from .pagination import DateWindow, EmptyDirectoryWindow
+from .parser import (Article, LinkItem, is_attachment_url, is_channel_or_index_url, has_document_headline, discover_channel_urls, extract_article, extract_links,
                      extract_pagination_urls, is_probably_article_url, clean_text, navigation_soup)
 from .scope import channel_allowed, column_name, core_urls
+
+BOUNDARY_DAYS = 2
+
+
+def needs_boundary_detail(item, start, end):
+    if item.in_navigation or not item.date_reliable or not item.publish_date:
+        return False
+    day = item.publish_date.date()
+    distance = max((start.date() - day).days, (day - end.date()).days)
+    if not 1 <= distance <= BOUNDARY_DAYS:
+        return False
+    title = item.title
+    if looks_like_procurement_or_hiring(title):
+        return False
+    return bool(has_document_headline(item) or looks_like_personnel(title, "") or
+                (not looks_like_news_or_meeting(title) and detect_official_document_type(title)))
+
+
+def confirmed_publication_header(rows, date):
+    day = fmt_date(date)
+    published = [r for r in rows if r["kind"] in {"标题栏发布日期", "发布元数据"}]
+    if not published or any(r["date"] != day for r in published):
+        return False
+    if any(r["kind"] == "发布元数据" for r in published):
+        return True
+    for row in published:
+        match = re.search(r"(?:发布日期|发布时间|公开日期|公开时间)\s*[:：]?\s*(\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}(?!\d)日?)", row["quote"])
+        if match and fmt_date(parse_cn_date(match[1])) == day:
+            return True
+    return False
+
 
 class GovCrawler:
     def __init__(
@@ -199,6 +233,32 @@ class GovCrawler:
         self.write_log()
         return dedupe_records(all_records)
 
+    def _parse_list(self, html, final_url, source, column):
+        # Always fetch the list first. Reuse extraction only for identical HTML at the same URL.
+        digest = hashlib.sha256(b"list-v1:" + html.encode("utf-8", errors="surrogatepass")).hexdigest()
+        with self.stage("list_parse", source, final_url, column) as stage:
+            if self.cache:
+                try:
+                    cached = self.cache.get_list(final_url, digest)
+                    if cached is not None:
+                        stage["cache_hit"] = True
+                        return cached
+                except sqlite3.Error:
+                    self.log("列表解析缓存读取失败，重新解析")
+            soup = navigation_soup(html)
+            links = extract_links(html, final_url, only_same_site=True, _soup=soup)
+            pages = extract_pagination_urls(html, final_url, _soup=soup)
+            empty_text = {"暂无数据", "暂无记录", "暂无相关信息", "没有相关记录"}
+            empty = soup.get_text(strip=True) in empty_text or any(
+                node.get_text(strip=True) in empty_text for node in soup.select(
+                    "main .empty, article .empty, .list-empty, .no-data, .no-record, [data-list-empty]"))
+            if self.cache:
+                try:
+                    self.cache.put_list(final_url, digest, links, pages, empty)
+                except sqlite3.Error:
+                    self.log("列表解析缓存保存失败，不影响本次采集")
+            return links, pages, empty
+
     def crawl_source(self, source: dict, start, end) -> list[dict]:
         name = source["name"]
         self.log(f"\n=== {name} ===")
@@ -219,6 +279,7 @@ class GovCrawler:
         discovered = 0
         list_count = 0
         date_windows = {}
+        empty_directories = EmptyDirectoryWindow()
         noted_columns = set(channel_names)
         self._memory_checkpoints.clear()
         evidence = {}
@@ -232,6 +293,7 @@ class GovCrawler:
             visited.add(key)
             try:
                 column = channel_names.get(list_url, "")
+                initial_channels = discovered
                 saved_page = self.task_state.get("page", name, list_url) if self.task_state else None
                 saved_html = self.task_state.get("page_html", name, list_url) if saved_page and saved_page.get("status") == "complete" else None
                 if saved_html:
@@ -251,8 +313,7 @@ class GovCrawler:
                                             column=column, reason="入口重定向到 " + final_url, stop="重定向到已检查页面"))
                     continue
                 visited.add(final_key)
-                soup = navigation_soup(html)
-                links = extract_links(html, final_url, only_same_site=True, _soup=soup)
+                links, next_urls, explicit_empty = self._parse_list(html, final_url, name, column)
                 if self.task_state:
                     self.task_state.put("page_html", name, list_url, dict(html=html, final_url=final_url))
                 # 把列表页URL写入候选上下文，便于判断“是否来自政策栏目”。
@@ -283,7 +344,6 @@ class GovCrawler:
                     discovered += 1
                     self.log(f"发现子栏目: {channel}")
 
-                next_urls = extract_pagination_urls(html, final_url, _soup=soup)
                 navigation_keys.update(normalize_url_for_dedupe(url) for url in next_urls)
                 for item in links:
                     if is_attachment_url(item.url):
@@ -294,26 +354,40 @@ class GovCrawler:
                     and not x.in_navigation
                     and self.should_fetch_candidate(x)
                 ]
+                discovered_urls = set(channels)
+                directory = not content_items and any(
+                    not link.in_navigation and normalize_url_for_dedupe(link.url) != key and
+                    link.url in discovered_urls and channel_allowed(source, link.url, link.title, self.full_scan)
+                    for link in links)
+                repeated_empty = empty_directories.observe(
+                    chain_key, list_url, html, next_urls,
+                    directory and not (explicit_empty or redirected_home)
+                    and initial_channels == discovered and not any(is_attachment_url(x.url) for x in links)
+                    and not any(p in urlparse(final_url).path for p in
+                                ("/common/search/","/dataproxy.jsp","/getMessage.do","/page/build/unit")))
+                deep = self.full_scan or self.verify_dates
+                empty_reason = "连续三页仅有相同目录，未识别文章，需核查栏目解析"
                 if self.task_state:
-                    discovered_urls = set(channels)
-                    directory = any(not link.in_navigation and normalize_url_for_dedupe(link.url) != key and link.url in discovered_urls and
-                                    channel_allowed(source, link.url, link.title, self.full_scan) for link in links)
-                    empty_text = {"暂无数据", "暂无记录", "暂无相关信息", "没有相关记录"}
-                    explicit_empty = soup.get_text(strip=True) in empty_text or any(
-                        node.get_text(strip=True) in empty_text for node in soup.select(
-                            "main .empty, article .empty, .list-empty, .no-data, .no-record, [data-list-empty]"))
                     outside_period = content_items and all(x.date_reliable and x.publish_date and
                                                            not in_range(x.publish_date, start, end) for x in content_items)
                     outcome = ("入口跳转到首页，栏目需核查" if redirected_home else
+                               empty_reason if repeated_empty else
                                "候选列表日期均在本期之外" if outside_period else
                                "已识别文章候选" if content_items else "已识别栏目目录" if directory else
                                "官网标注暂无记录" if explicit_empty else "仅识别分页入口" if next_urls else
                                "识别到附件但未识别文章，详见附件候选清单" if any(is_attachment_url(x.url) for x in links) else
                                "未识别文章或有效子栏目，需核查")
-                    checked = not redirected_home and bool(content_items or directory or explicit_empty)
+                    checked = not redirected_home and not repeated_empty and bool(content_items or directory or explicit_empty)
                     self.task_state.put("page", name, list_url, dict(status="complete" if checked else "empty",
                                         column=column, outcome=outcome, reason="" if checked else outcome,
+                                        failure_kind="repeated_directory" if repeated_empty else "",
                                         links=len(links), candidates=len(content_items)))
+                if repeated_empty:
+                    self.log(f"{empty_reason}：{list_url}")
+                    if not deep:
+                        self._page_stop(name, list_url, "连续重复空目录，停止翻页")
+                        self.progress("pagination_stopped",source=name,url=final_url,reason="repeated_directory")
+                        continue
                 content_urls = sorted({x.url for x in content_items})
                 fingerprint = hashlib.sha256("\n".join(content_urls).encode()).hexdigest() if content_urls else ""
                 fingerprints = page_fingerprints.setdefault(chain_key, set())
@@ -369,7 +443,7 @@ class GovCrawler:
                     enabled=bool(scope.get("date_stop")),
                     minimum_pages=scope.get("minimum_pages", 3),
                     old_pages_required=scope.get("old_pages_required", 2)))
-                if window.observe(content_items, start):
+                if window.observe(content_items, start - timedelta(days=BOUNDARY_DAYS)):
                     self._page_stop(name, list_url, "日期窗口已结束")
                     self.log(f"日期窗口已结束，停止历史翻页: {final_url}")
                     self.progress("pagination_stopped", source=name, url=final_url, reason="date_window")
@@ -380,7 +454,14 @@ class GovCrawler:
                     next_key = normalize_url_for_dedupe(next_url)
                     if next_key not in queued and next_key not in visited:
                         queued.add(next_key)
-                        pending.append((next_url, True, chain_key))
+                        # Give clean AJAX/search pagination endpoints a fresh DateWindow if the static wrapper page had mixed undated widgets
+                        api_pager = any(p in urlparse(next_url).path for p in ("/common/search/", "/dataproxy.jsp", "/getMessage.do", "/page/build/unit"))
+                        next_chain = (
+                            normalize_url_for_dedupe(re.sub(r"([?&](?:page|startrecord|endrecord|pageNo)=)\d+", r"\g<1>1", next_url))
+                            if (not is_pagination and api_pager and window.disabled)
+                            else chain_key
+                        )
+                        pending.append((next_url, True, next_chain))
                         channel_names[next_url] = channel_names.get(list_url, "")
                         self.log(f"发现下一页: {next_url}")
             except Exception as e:
@@ -404,7 +485,7 @@ class GovCrawler:
             self.task_state.put("page", name, url, {**page, "stop": reason})
 
     def load_article(self, url: str, title: str, name: str, column: str = "") -> tuple[Article, bool]:
-        key = "parser-v3|" + normalize_url_for_dedupe(url)
+        key = "parser-v8|" + normalize_url_for_dedupe(url)
         with self.stage("detail", name, url, column) as stage:
             if self.cache:
                 try:
@@ -418,6 +499,20 @@ class GovCrawler:
             html, final_url = self.client.fetch_text(url)
             self.progress("page_processed", source=name, kind="detail")
             article = extract_article(html, final_url, fallback_title=title, source_name=name)
+            if (clean_text(article.text) in {"", clean_text(article.title), "加载中", "正在加载", "请稍候"}
+                    and self.client.browser_fallback is True and not self.client._needs_browser_render(html, final_url)):
+                try:
+                    rendered, rendered_url = self.client.render_detail(final_url)
+                    if normalize_url_for_dedupe(rendered_url) == normalize_url_for_dedupe(final_url):
+                        retry = extract_article(rendered, rendered_url, fallback_title=article.title, source_name=name)
+                        if len(retry.text) >= 20 and retry.text != retry.title:
+                            if not retry.publish_date:
+                                retry.publish_date, retry.date_source = article.publish_date, article.date_source
+                            retry.date_evidence.extend(r for r in article.date_evidence if r not in retry.date_evidence)
+                            article = retry
+                            self.log(f"浏览器补取正文：{url}")
+                except Exception as error:
+                    self.log(f"浏览器补取未完成：{url} | {type(error).__name__}")
             if self.cache and article.publish_date and len(article.text) >= 80:
                 try:
                     self.cache.put(key, article)
@@ -452,13 +547,18 @@ class GovCrawler:
             elif status != "pending" and saved and saved.get("status") in {"detail_failed", "llm_failed"}:
                 self.progress("issue_resolved", source=name, url=item.url, kind="candidate")
         checkpoint("pending")
-        if not reconsider and not self.verify_dates and not (saved and saved.get("article")) and item.date_reliable and item.publish_date and not in_range(item.publish_date, start, end):
-            checkpoint("out_of_range")
+        boundary_check = needs_boundary_detail(item, start, end)
+        payload.pop("boundary_detail_check", None)
+        if not boundary_check and not reconsider and not self.verify_dates and not (saved and saved.get("article")) and item.date_reliable and item.publish_date and not in_range(item.publish_date, start, end):
+            checkpoint("out_of_range", reason=f"列表标注日期 {fmt_date(item.publish_date)} 在期外，未读取详情")
             return None, 0
         if looks_like_project_eia_publicity(item.title, "", url=item.url):
             self.reject(source, item, reason="单个建设项目环评公示，列表阶段排除")
             checkpoint("excluded", reason="单个建设项目环评公示")
             return None, 0
+        if boundary_check:
+            payload["boundary_detail_check"] = True
+            self.log(f"边界日期核查：{item.title} | 列表 {fmt_date(item.publish_date)} | {item.url}")
         fetched = 0
         try:
             if saved and saved.get("article") and (reconsider or saved.get("status") in {"pending", "llm_failed"}):
@@ -470,7 +570,7 @@ class GovCrawler:
             checkpoint("pending", article={**asdict(article), "publish_date": article.publish_date.isoformat() if article.publish_date else None})
             fetched = int(not cached)
             weak = article.date_source in {"发文日期", "更新日期", "页面日期线索", "网址日期线索"}
-            use_list = item.date_reliable and item.publish_date and (not article.publish_date or weak)
+            use_list = not boundary_check and item.date_reliable and item.publish_date and (not article.publish_date or weak)
             pub_date = item.publish_date if use_list else article.publish_date or item.publish_date
             date_source = "列表标注日期" if use_list else article.date_source if article.publish_date else "列表日期线索"
             weak_only = (weak or not article.publish_date) and not use_list
@@ -487,9 +587,17 @@ class GovCrawler:
             corroborated = bool(item.date_reliable and not conflict and article.date_source=="标题栏发布日期")
             meta_conflict = (not corroborated and pub_date and not use_list and
                              any(r["kind"]=="发布元数据" and in_range(parse_cn_date(r["date"]),start,end)!=in_range(pub_date,start,end) for r in rows))
+            header_conflict = pub_date and any(
+                r["kind"] == "标题栏发布日期" and in_range(parse_cn_date(r["date"]),start,end) != in_range(pub_date,start,end)
+                for r in rows
+            )
+            # A clearly labelled publication day in the article header can outweigh a list badge.
+            # A bare date, or contradictory publication evidence on the page, still needs review.
+            if boundary_check and boundary and not meta_conflict and not header_conflict and article.date_source == "标题栏发布日期":
+                boundary = not confirmed_publication_header(rows, pub_date)
             disputed_lists = item.list_date_conflict and (weak_only or not item.list_dates or
                              any(in_range(parse_cn_date(d),start,end)!=in_range(pub_date,start,end) for d in item.list_dates))
-            ambiguous = boundary or meta_conflict or disputed_lists
+            ambiguous = boundary or meta_conflict or disputed_lists or header_conflict
             review = {}
             if weak_only or ambiguous:
                 dates = [parse_cn_date(r["date"]) for r in rows]+[item.publish_date,pub_date]
@@ -537,8 +645,12 @@ class GovCrawler:
                 checkpoint(decision.get("status", "excluded"), reason=decision.get("reason", ""))
                 return None, fetched
             record = self.article_to_record(source, article, pub_date, decision["cls"], llm_result=decision.get("llm_result"))
-            record.update(date_source=date_source, date_conflict=conflict or item.list_date_conflict or
-                          any(r["kind"]=="发布元数据" and r["date"]!=fmt_date(pub_date) for r in rows),
+            meta_mismatch = (
+                not corroborated
+                and article.date_source != "标题栏发布日期"
+                and any(r["kind"] == "发布元数据" and r["date"] != fmt_date(pub_date) for r in rows)
+            )
+            record.update(date_source=date_source, date_conflict=conflict or item.list_date_conflict or meta_mismatch,
                           article_date=fmt_date(article.publish_date), list_date=fmt_date(item.publish_date))
             if review.get("date"):
                 record.update(date_review_model=review["model"], date_review_quote=review["quote"],
@@ -605,7 +717,7 @@ class GovCrawler:
             "依申请公开", "网站地图", "隐私声明", "联系我们", "政府网站工作年度报表", "图片", "政务服务",
         }:
             return False
-        if is_attachment_url(item.url):
+        if is_attachment_url(item.url) or is_channel_or_index_url(item.url, item.title):
             return False
         if has_document_headline(item):
             return True
@@ -681,7 +793,8 @@ class GovCrawler:
                 cls["decision_source"] = "规则兜底命中（LLM未启用）"
                 cls["rule_reason"] = reason
                 return {"include": True, "cls": cls, "reason": reason}
-            return {"include": False, "cls": cls, "reason": f"{reason}；LLM未启用，模糊候选默认不收录"}
+            return {"include": False, "cls": cls, "status": "unjudged",
+                    "reason": f"{reason}；LLM未启用，模糊候选默认不收录"}
 
         llm_input = {
             "title": article.title,
@@ -754,6 +867,9 @@ class GovCrawler:
         if any("标题为网站名/栏目名/跳转提示" in r for r in reject_reasons):
             return "reject", "标题为网站名/栏目名/跳转提示，直接排除"
 
+        if cls.get("video_only"):
+            return "reject", "视频或纯多媒体报道，非正式政策文件，直接排除"
+
         if cls.get("project_eia_like"):
             return "reject", "单个建设项目环评受理/拟审查/审批决定类公示，属于项目文件，不按政策文件收录"
 
@@ -765,15 +881,15 @@ class GovCrawler:
         policy_hits = cls.get("policy_hits") or []
         in_policy_column = bool(cls.get("in_policy_column"))
         official_document_type = cls.get("official_document_type") or ""
+        procurement_or_hiring = bool(cls.get("procurement_or_hiring"))
 
         # 规则高置信保留：正式任免/任前公示/人选公示。
         if "人事任免" in categories and not news_like:
             return "accept", "规则高置信：正式人事任免/任前公示/人选公示"
 
-        if re.search(r"中标|成交结果|招标公告|采购意向|合同公示|采购合同|合同协议书|竞争性磋商",title) or (news_like and formal_policy):
-            return "ambiguous", "需区分采购交易、新闻引用与正式政策"
-        # v5.2：用户新口径——只要属于政策栏目且是正式文种（通知/函/决定/公告/公示等），
-        # 就确定算政策文件，不需要 GPT。
+        if procurement_or_hiring or (news_like and formal_policy):
+            return "ambiguous", "需区分单次采购交易/内部招聘、新闻引用与正式政策"
+        # 政策栏目且是正式公文文种（通知/通告/函/决定/公告/公示/条例/办法等），按宽泛政务口径直收，报告中按行业相关性分栏展示。
         if formal_policy and in_policy_column and official_document_type:
             return "accept", f"规则硬通过：政策栏目正式文种（{official_document_type}）"
 
@@ -828,7 +944,12 @@ class GovCrawler:
 
     def article_to_record(self, source: dict, article: Article, pub_date, cls: dict, llm_result: dict | None = None) -> dict:
         title = article.title
-        summary = cls.get("llm_summary") or make_summary(title, article.text, self.keywords)
+        personnel = "人事任免" in cls.get("categories", [])
+        evidence = document_facts(title, article.text, personnel)
+        if personnel:
+            summary = personnel_summary(evidence["personnel_facts"])[:650] or "尚未定位到明确的人事决定原句，请核对原文或附件。"
+        else:
+            summary = cls.get("llm_summary") or make_summary(title, article.text, self.keywords)
         change_points = cls.get("llm_change_points") or extract_change_points(article.text, self.keywords)
         attachment_infos = []
         if article.attachments:
@@ -848,6 +969,7 @@ class GovCrawler:
             else:
                 personnel_stage = "任免阶段待核对"
         return {
+            **evidence,
             "title": title,
             "url": article.url,
             "normalized_url": normalize_url_for_dedupe(article.url),
@@ -868,8 +990,9 @@ class GovCrawler:
             "source_excerpt": excerpt[:240] + ("…" if len(excerpt) > 240 else ""),
             "model_body_excerpted": bool(llm_result and llm_result.get("body_excerpted")),
             "personnel_stage": personnel_stage,
-            "industry_relevance": ((llm_result or {}).get("relevance_to_pesticide_chemical_enterprise") or
-                                   ("规则识别到企业相关线索" if cls.get("business_related") else "未单独确认")),
+            "industry_relevance": "" if personnel else evidence["focus"],
+            "policy_tier": ("人事任免" if personnel else
+                            "强行业相关" if evidence["focus"] == "直接相关" else "泛政务参考"),
             "decision_source": cls.get("decision_source", "规则命中"),
             "rule_reason": cls.get("rule_reason", ""),
             "policy_subtype": cls.get("policy_subtype", ""),
@@ -922,7 +1045,7 @@ class GovCrawler:
                         if not target:
                             stage["error"] = True
                             self.progress("error", source=record.get("source_name", ""), kind="attachment")
-                            self.log(f"附件下载失败（PDF 已生成）: {url}")
+                            self.log(f"附件下载失败（保留原文链接）: {url}")
                 attachment["local_path"] = downloads[url]
         manifest = [{"title": record["title"], "url": record["url"], "attachments": record.get("attachments", [])}
                     for record in records if record.get("attachments")]
@@ -949,7 +1072,7 @@ class GovCrawler:
                                  date_review_quote=p.get("date_review",{}).get("quote",""),
                                  status=p.get("status"), reason=p.get("reason") or "发布时间不在统计区间")
                             for name, url, p in self.task_state.rows("candidate")
-                            if p.get("status") in {"excluded", "out_of_range", "llm_failed"}]
+                            if p.get("status") in {"excluded", "out_of_range", "llm_failed", "unjudged"}]
             (self.output_dir / "rejected_candidates.json").write_text(
                 json.dumps(rejected, ensure_ascii=False, indent=2), encoding="utf-8"
             )
@@ -990,19 +1113,15 @@ def dedupe_links(items: Iterable[LinkItem]) -> list[LinkItem]:
 
 
 def dedupe_records(records: Iterable[dict]) -> list[dict]:
+    """Deduplicate strictly by normalized URL, keeping distinct column URLs per user policy."""
     seen = set()
     out = []
     for r in records:
-        title_key = normalize_title(r.get("title", ""))
         url = r.get("normalized_url") or normalize_url_for_dedupe(r.get("url", ""))
-        keys = [("url", url)] if url else []
-        if r.get("content_hash"):
-            keys.append(("hash", r.get("source_name", ""), r.get("publish_date", ""), title_key, r.get("content_hash"),
-                         tuple(sorted(a.get("url", "") for a in r.get("attachments", [])))))
-        if any(k in seen for k in keys):
+        key = ("url", url) if url else ("row", id(r))
+        if key in seen:
             continue
-        for k in keys:
-            seen.add(k)
+        seen.add(key)
         out.append(r)
     return out
 

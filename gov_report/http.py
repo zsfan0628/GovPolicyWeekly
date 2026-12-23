@@ -373,6 +373,10 @@ class HttpClient:
         finally:
             page.close()
 
+    def render_detail(self, url: str) -> tuple[str, str]:
+        time.sleep(self.sleep)
+        return self._fetch_text_browser(url)
+
     def close_browser(self) -> None:
         try:
             if self._browser:

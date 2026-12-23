@@ -87,6 +87,54 @@ class ControllerTests(unittest.TestCase):
         self.controller.shutdown()
         self.temporary.cleanup()
 
+    def test_checkpoint_is_saved_when_ready_even_without_further_config_changes(self):
+        from gov_report.task_state import TaskState
+        self.controller.saveConfig({})
+        task = TaskState(self.root / "runtime" / "task.sqlite3",dict(sources=[dict(name="测试")]))
+        self.controller._task_path = str(task.path)
+        self.controller._progress(dict(event="task_ready",path=str(task.path),summary=task.summary()))
+        restored = DesktopController(Sources(),self.controller.store)
+        try:
+            self.assertTrue(restored.hasTask)
+            self.assertEqual(restored._task_path,str(task.path))
+            self.assertEqual(restored._coverage["pending"],1)
+        finally:
+            restored.shutdown()
+
+    def test_model_resume_requires_single_use_consent_and_preserves_preferences(self):
+        from gov_report.task_state import TaskState
+        c = self.controller
+        task = TaskState(self.root/"resume.sqlite3",dict(sources=[c.sources.source_data[0]],
+                         start_date="2026-11-20",end_date="2026-11-26",strict=True,use_llm=True,
+                         allow_rule_fallback=False,date_review_budget=8))
+        task.put("budget","","date_requests",{"used":3})
+        c._task_path = str(task.path)
+        opts = dict(use_llm=False, strict_mode=False, date_review_budget=0,
+                    openai_api_key="fixture-only", openai_model="fixture",
+                    openai_base_url="https://example.test/v1")
+        c.saveConfig(opts)
+        saved = c.store.load()
+        notices = []
+        c.resumeModelRequested.connect(notices.append)
+        with patch("gov_report.desktop.subprocess.Popen", side_effect=OSError("fixture")) as spawn:
+            c.resumeTask("resume",opts)
+            self.assertIn("上限：8 次",notices[-1])
+            self.assertIn("累计已用 3 次",notices[-1])
+            self.assertIn("当前未启用模型",notices[-1])
+            self.assertNotIn(opts["openai_api_key"],notices[-1])
+            c.confirmResume(False)
+            c.confirmResume(True)
+            spawn.assert_not_called()
+            c.resumeTask("llm",opts)
+            spawn.assert_not_called()
+            c.confirmResume(True)
+            c.confirmResume(True)
+            self.assertEqual(spawn.call_count,1)
+            self.assertIn("--resume-task",spawn.call_args.args[0])
+            self.assertNotIn("--no-llm",spawn.call_args.args[0])
+        self.assertEqual(c.store.load(),saved)
+        self.assertFalse(c.config["use_llm"])
+
     def test_latest_weekly_report_uses_period_not_pdf_mtime_or_attachment(self):
         reports = self.controller.reports
         self.assertEqual(self.controller.latestReport, {})

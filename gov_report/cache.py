@@ -7,10 +7,11 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .parser import Article
+from .parser import Article, LinkItem
 
 
 class ArticleCache:
@@ -21,6 +22,35 @@ class ArticleCache:
         with closing(sqlite3.connect(self.path)) as connection, connection:
             connection.execute("CREATE TABLE IF NOT EXISTS articles "
                                "(url TEXT PRIMARY KEY, fetched REAL NOT NULL, payload TEXT NOT NULL)")
+            connection.execute("CREATE TABLE IF NOT EXISTS parsed_lists "
+                               "(url TEXT PRIMARY KEY, digest TEXT NOT NULL, updated REAL NOT NULL, payload TEXT NOT NULL)")
+            connection.execute("DELETE FROM parsed_lists WHERE updated < ?", (time.time() - 7 * 86400,))
+
+    def get_list(self, url, digest):
+        with self.lock, closing(sqlite3.connect(self.path)) as db:
+            row = db.execute("SELECT payload FROM parsed_lists WHERE url=? AND digest=?", (url, digest)).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row[0])
+            links = []
+            for item in data["links"]:
+                if item["publish_date"]:
+                    item["publish_date"] = datetime.fromisoformat(item["publish_date"])
+                item["list_dates"] = tuple(item["list_dates"])
+                links.append(LinkItem(**item))
+            return links, data["pages"], data["empty"]
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    def put_list(self, url, digest, links, pages, empty):
+        if not links:
+            return
+        rows = [dict(asdict(link), publish_date=link.publish_date.isoformat() if link.publish_date else None)
+                for link in links]
+        payload = json.dumps(dict(links=rows, pages=pages, empty=empty), ensure_ascii=False)
+        with self.lock, closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("INSERT OR REPLACE INTO parsed_lists VALUES (?,?,?,?)", (url, digest, time.time(), payload))
 
     def get(self, key: str, *, now: float | None = None) -> Article | None:
         now = time.time() if now is None else now

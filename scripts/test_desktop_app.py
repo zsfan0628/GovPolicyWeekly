@@ -150,16 +150,27 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
     def wait_for(predicate, timeout=30000):
         deadline = time.monotonic() + timeout / 1000
         while not predicate() and time.monotonic() < deadline:
-            QTest.qWait(50)
+            QTest.qWait(35)
+            time.sleep(.015)  # Yield the GIL to in-process report rendering and file scans.
         assert predicate(), "Timed out; recent log: " + repr(backend.logs.rows[-8:])
 
     def passed(name):
         checks.append(name)
         print("PASS:", name, flush=True)
 
+    def return_from_review():
+        wait_for(lambda: window.property("reviewing"))
+        assert find("reviewItems").property("count") > 0
+        click("reviewBack")
+        assert not window.property("reviewing")
+
     try:
         wait_for(lambda: not window.property("booting"))
         assert not backend.isDemo
+        assert find("homePane").isVisible()
+        click("homeCollect")
+        QTest.qWait(180)
+        assert window.property("page")==0
         assert find("apiUrl").property("text") == fixture.url + "/v1"
         assert find("apiKey").property("keyHidden")
         assert find("requestInterval").property("value") == 0
@@ -314,6 +325,21 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         assert "/files/attachment.pdf" in fixture.requests
         assert len(fixture.posts) == 1, "Repeated input should reuse the shared model cache"
         passed("Opt-in attachment download runs after PDF export and writes its manifest")
+        wait_for(lambda: window.property("reviewing"))
+        window.grabWindow().save(str(artifacts/"review.png"))
+        click("reviewEdit")
+        assert find("reviewEditor").property("visible")
+        find("editReviewTitle").setProperty("text","本地修订测试")
+        click("reviewCommit")
+        assert find("reviewPane").property("dirty")
+        click("reviewSave")
+        wait_for(lambda: not find("reviewPane").property("dirty"))
+        edited = next(pdf_path.parent.glob("review-*/data.json"))
+        assert any(row["title"] == "本地修订测试" for row in json.loads(edited.read_text(encoding="utf-8")))
+        assert "本地修订测试" not in (pdf_path.parent/"data.json").read_text(encoding="utf-8")
+        assert len(fixture.posts)==1
+        return_from_review()
+        passed("Review edits export a new report without changing the original or calling the model")
 
         click("testModel")
         assert find("modelTestDialog").property("visible")
@@ -341,6 +367,7 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         assert backend._coverage["counts"]["llm_failed"] == 1
         assert any(row['eventKind']=='warning' and row['eventAction']=='coverage' for row in backend.activity.rows)
         failed_task_path = backend._task_path
+        return_from_review()
         fixture.model_fail = False
         before_requests = list(fixture.requests)
         click("taskCoverage")
@@ -349,6 +376,13 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         QTest.qWait(100)
         window.grabWindow().save(str(artifacts / "05-coverage-partial.png"))
         click("retryModelFailures")
+        assert find("resumeModelDialog").property("visible") and not backend.running
+        assert "API" in find("resumeModelDialog").property("message")
+        click("cancelResume")
+        assert not backend.running and fixture.requests == before_requests
+        click("taskCoverage")
+        click("retryModelFailures")
+        click("approveResume")
         wait_for(lambda: backend.running)
         wait_for(lambda: not backend.running, 60000)
         assert backend._task_path == failed_task_path
@@ -363,6 +397,7 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         changes = json.loads((attempt / "changes.json").read_text(encoding="utf-8"))
         assert any(x["previous"] == "llm_failed" and x["current"] == "included" for x in changes)
         passed("Incomplete model review is visible; model-only retry preserves records without website requests")
+        return_from_review()
 
         find("apiKey").setProperty("text", "wrong-local-key")
         click("fetchModels")
@@ -407,10 +442,13 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
 
         click("taskCoverage")
         click("resumeTask")
+        if find("resumeModelDialog").property("visible"):
+            click("approveResume")
         wait_for(lambda: backend.running)
         wait_for(lambda: not backend.running, 60000)
         assert backend.state == "已完成" and backend.hits == 2, backend.logs.rows[-10:]
         passed("Stopped task resumes from the persisted task file")
+        return_from_review()
 
         old_pdf = Path(backend.lastPdf)
         before_calls = len(fixture.posts)
@@ -426,6 +464,7 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         fresh = json.loads((Path(backend.lastPdf).parent / "runtime_summary.json").read_text(encoding="utf-8"))
         assert not fresh["cache_enabled"] and fresh["mode"] == "new"
         passed("Fresh verification confirms, bypasses caches and preserves the previous report")
+        return_from_review()
 
         before = backend.process
         backend.start("2026-10-20", "2026-10-01", {})

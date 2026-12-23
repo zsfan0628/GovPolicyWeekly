@@ -2,10 +2,10 @@
 
 ## Scope
 
-`config/sources.yaml` retains the 30-site, 703-entry audit inventory. It is not
-an inventory of every clickable item on those sites. `config/crawl_scope.yaml`
-contains an exact-name allowlist for daily policy/personnel columns; currently
-410 configured entries match it. The original entries are not deleted.
+The bundled `config/sources.yaml` has **703 preset list entries across 30 sites**.
+After applying `config/crawl_scope.yaml`, URL overrides and deduplication,
+`core_urls()` returns **409 daily entry points** in total. Neither figure counts
+every page or column on those sites.
 
 日常不再从每个首页广泛展开。只访问核心入口、符合白名单且位于核心分支内的
 子栏目，以及它们的分页。混合的通知公告栏目保留；生活资讯、来信、招标中标、
@@ -14,21 +14,25 @@ contains an exact-name allowlist for daily policy/personnel columns; currently
 
 ## Date Windows
 
-每页读完即处理候选文章，不再等待整个站点历史列表遍历完。
-有可靠列表日期且超出区间的文章不进入正文抓取；仅从 URL 或标题猜到的日期
-不足以直接跳过正文。列表的独立日期元素优先于标题里提及的历史日期。
+逐页处理候选。可靠的期外列表日期通常可跳过详情，但起止边界外各两天内的
+正式文件、任免类标题会额外核对，统计期不扩大。仅凭 URL 或标题中的日期不能跳过正文。
 
 日期停止翻页依据运行中观察到的排序，不是网站提供的完整性保证：
 
-- 同一分页链至少读取三页，每页至少两条非置顶候选。
+- 同一分页链至少连续读取三页，每页至少两条非置顶候选。
 - 所有普通候选均有可靠日期，页内及跨页保持倒序。
-- 连续至少两页普通候选全部早于开始日期，才不再请求下一页。
+- 连续至少两页普通候选全部早于缓冲起点（开始日期减两天），才不再请求下一页。
 - 置顶条目仍检查，但不用于判断列表是否已越过日期窗口。
-- 日期缺失、只有一条普通候选或日期逆序时，该链不进行日期提前停止。
+- 日期缺失或普通候选不足两条会重新计数；发现日期乱序则该链不再按日期提前停止。
 - 重复分页保护仍保留，并继续支持 JCMS 首组衔接。
 
-异常置顶标记、后续分页突然插入新文章、网页结构变化仍可能造成漏检。
-完整性核对可用 `--full-scan --no-cache`；它也不能突破登录、验证码或不可访问页面。
+**重复空目录**：同一静态分页链沿唯一下一页连续三页仅有相同目录，去掉翻页控件后文字和链接均相同，
+且无文章、附件或新子栏目时，日常任务停止该链，记录 `repeated_directory` 待核查。
+链接数相同不足以触发。官网明确标注暂无记录、跳回首页或特定动态列表接口不按此规则处理。
+
+「深度核验」（`--no-cache --verify-dates`）和 `--full-scan` 遇到上述情况仍记录待核查，但不因此停翻。
+前者核对已发现候选的详情日期，不扩大入口范围；后者使用完整预设范围、关闭日期停翻。
+两者仍有重复文章分页保护，不能保证发现所有页面或访问受限内容。
 
 ## Concurrency and Cache
 
@@ -38,6 +42,7 @@ contains an exact-name allowlist for daily policy/personnel columns; currently
 
 缓存位于输出根目录的 `.cache/`，不随日期范围重新建立：
 
+- 新任务仍请求列表，仅在地址和内容均未变化时复用链接解析结果。断点恢复可复用已完成页面。
 - 正文快照保存在 SQLite 中，仅保存成功提取、正文至少 80 字且有日期的文章。
 - 发布不足 48 小时、缺失日期或快照已满七天的文章重新抓取。
 - 每次仍重新检查日期和规则；不是把上一次报告原样复制到新日期。
@@ -49,31 +54,32 @@ contains an exact-name allowlist for daily policy/personnel columns; currently
 
 ## Attachments and Progress
 
-所有桌面入口每次启动默认关闭附件下载，命令行默认同样不下载。
-关闭只是不进行新的下载，不会删除过去已下载的文件。原始附件链接仍保留。
+桌面端每次启动默认关闭批量下载，命令行需显式传入 `--download-attachments`。
+关闭不删除旧附件；原始链接仍保留。[手动预览](retrieval-quality.md)会另行联网，不受此开关控制。
 
-显式开启后先导出 PDF，界面出现“打开本次 PDF”；随后执行单独的附件阶段。
-下载结果记录在 `attachment_downloads.json`，同时更新 `data.json` 的本地路径。
-附件失败显示警告，不撤销已生成的 PDF。附件仍未下载完时关闭软件会停止下载。
+1. 先在任务目录内暂存 PDF、Word、Excel 和 JSON，此时本次 PDF 尚未就绪。
+2. 如已开启下载，再处理收录条目的附件。成功文件使用相对路径，同名文件不覆盖；单个下载失败会警告并保留链接，`local_path` 留空。结果写入 `attachment_downloads.json` 和 `data.json`。
+3. 检查导出文件、日志和摘要后，备份并替换本次任务的报告文件，最后放入 PDF，才发出 `report_ready`。这是本地保存，不是上传。
+
+导出失败不发布半套报告；替换失败会尝试回滚。若文件被占用导致恢复受阻，保留 `.review-publish-*` 备份目录，关闭占用程序后[恢复同一任务](task-recovery.md)。任务断点与已发布报告分别保存。
 
 界面和 `runtime_summary.json` 分别统计列表、正文、模型及附件数量、耗时、
 缓存命中和错误。并行阶段显示累计任务耗时，不能简单相加当作总运行时长。
 
 ## Verification
 
+在项目根目录用已安装依赖的环境运行离线检查（macOS / Linux）：
+
 ```bash
-python -m unittest discover -s tests -v
-python desktop_app.py --smoke-test --artifacts release-check/performance-desktop
-
-# Maintenance comparison; may take much longer than a daily run.
-python main.py --start-date 2026-10-17 --end-date 2026-10-23 --full-scan --no-cache --workers 1
-
-# Download attachments only when explicitly requested.
-python main.py --days 7 --download-attachments
+export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
+python -B -m unittest discover -s tests -p 'test_crawl_performance.py' -v
+python -B -m unittest discover -s tests -p 'test_pagination_evidence.py' -v
+python -B -m unittest discover -s tests -p 'test_report_publication.py' -v
+python -B desktop_app.py --smoke-test --artifacts release-check/performance-desktop
 ```
 
 本地分页对照样例中，核心模式与完整遍历均收录同样两篇目标文章，访问次数从
 14 次减至 5 次；这只是可重复的离线测试，不是对真实三十站的测速承诺。
 桌面集成检查使用本地 HTTP 和模型服务，不调用真实用户的付费 API。
 
-本次源码修改不会自动更新旧版 Windows exe；发布前仍需重新进行 Windows 构建测试。
+本次升级仅在本地源码中，尚未发布；旧版 Windows exe 不会自动获得这些改动。

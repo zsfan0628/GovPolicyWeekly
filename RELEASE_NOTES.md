@@ -1,22 +1,24 @@
-改进发布日期核查，并修复桌面导航按钮的双重轮廓。
+全新桌面工作台：按日期浏览周报，跨期检索政策，集中复核存疑网页。
 
 ## English
 
-- Disputed publication dates can be checked against quoted page evidence. Unconfirmed historical clues are kept separate from inaccessible pages.
-- Model date reviews are unlimited by default. An optional task-wide request cap survives resume; cache hits do not consume it. Unresolved pages remain available for review.
-- Navigation now uses a single rounded selection background for mouse input and a matching keyboard focus outline.
+- Switch report editions, filter by publication day and review unresolved pages in a dedicated queue.
+- Search archived text across reports, compare runs for the same period and save topics, bookmarks and local notes.
+- Read with adjustable type, preview supported attachments and save revisions separately from the original.
+- Pick sites from a searchable dropdown and choose rules only, standard or deep verification. Date checks and reporting evidence have been improved.
 
 ## 简体中文
 
-- 发布日期有争议时，可以让模型复核网页引文。未确认的历史线索与无法访问的页面分开记录。
-- 日期复核默认不限次数。可在“模型复判”中设置整次任务的请求上限；缓存命中不占次数，断点续跑保留已用次数。超出上限的文章保留待核查。
-- 导航按钮的选中底色与键盘焦点框统一圆角，鼠标点击不再叠加红框。
+- 在工作台切换历史报告，点击收录趋势按日期筛选，集中处理待核查网页。
+- 政策库支持跨期检索存档正文、对照同周期任务、收藏文件、保存专题和批注。
+- 阅读页支持调整字号、专注阅读、预览支持的附件和另存修订版，原报告保留。
+- 采集中心使用下拉搜索多选站点，提供仅规则、标准和深度核验三种模式，改进日期核验和收录依据展示。
 
 ## Windows x64 downloads / 下载
 
 | File | Purpose / 用途 |
 | --- | --- |
-| `GovPolicyWeekly_Setup_1.5.2.exe` | Installer / 安装版 |
+| `GovPolicyWeekly_Setup_1.6.0.exe` | Installer / 安装版 |
 | `GovPolicyWeekly_windows_portable.zip` | Extract the entire folder before running / 便携版，完整解压后再运行 |
 | `GovPolicyWeekly_windows_source.zip` | Source and Windows build scripts / 源码与 Windows 构建脚本 |
 | `SHA256SUMS.txt` | Verify the three downloads / 三个下载包的 SHA-256 |

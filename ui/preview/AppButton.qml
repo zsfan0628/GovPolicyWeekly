@@ -17,9 +17,9 @@ Button {
     Accessible.name: text || hint
     background: Rectangle {
         radius: 6
-        color: control.tone === "primary" ? (control.down ? Pearl.active : control.hovered ? Pearl.active : Pearl.accent)
+        color: control.tone === "primary" ? (control.down ? "#111213" : control.hovered ? "#393b3e" : "#242527")
              : control.tone === "danger" ? (control.hovered ? "#f6dddd" : "#f9ecec")
-             : control.tone === "ghost" ? (control.hovered ? "#140d3421" : "transparent")
+             : control.tone === "ghost" ? (control.hovered ? "#10000000" : "transparent")
              : control.hovered ? Pearl.soft : "#ffffff"
         border.width: control.visualFocus || control.tone === "default" ? 1 : 0
         border.color: control.visualFocus ? Pearl.accent : Pearl.line

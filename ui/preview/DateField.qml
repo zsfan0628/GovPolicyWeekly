@@ -37,7 +37,7 @@ Item {
         border.width: 1
         border.color: calendar.visible || control.activeFocus ? Pearl.frame : trigger.containsMouse ? Pearl.frame : Pearl.line
         Icon { x: 11; anchors.verticalCenter: parent.verticalCenter; name: "calendar-days"; width: 16; height: 16 }
-        Text { x: 37; anchors.verticalCenter: parent.verticalCenter; text: control.value; color: Pearl.ink; font.pixelSize: 13 }
+        Text { x: 37; anchors.verticalCenter: parent.verticalCenter; text: control.value || "选择日期"; color: Pearl.ink; font.pixelSize: 13 }
         Icon {
             anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
             name: "chevron-down"; width: 14; height: 14
@@ -57,6 +57,7 @@ Item {
         padding: 15
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         onOpened: {
+            if (!control.value) return
             let parts = control.value.split("-")
             control.viewYear = Number(parts[0]); control.viewMonth = Number(parts[1]) - 1
         }

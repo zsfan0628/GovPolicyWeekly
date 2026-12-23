@@ -14,7 +14,8 @@ TabButton {
         border.color: control.visualFocus ? Pearl.accent : Pearl.line
     }
     contentItem: Text {
-        text: control.text; font.pixelSize: 12; color: Pearl.active
+        text: control.text; font.pixelSize: 13; color: control.checked ? Pearl.ink : Pearl.muted
+        font.weight: control.checked ? Font.DemiBold : Font.Normal
         horizontalAlignment: Text.AlignHCenter; verticalAlignment: Text.AlignVCenter
     }
 }

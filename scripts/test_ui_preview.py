@@ -71,32 +71,42 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         passed('Configuration spacing and scroll reachability at three window sizes')
 
         navigation = find("mainNavigation")
-        lens = find("navigationLens")
-        initial_x = lens.property("x")
+        full_width = navigation.width()
         click(find("nav1"))
-        assert lens.property("x") > initial_x + 20, "Glass selection lens did not move"
-        QTest.qWait(600)
+        assert find("nav1").property("current") and not find("nav0").property("current")
+        click(find("toggleSidebar"))
+        assert navigation.width() < full_width and find("nav1").property("current")
+        click(find("toggleSidebar"))
+        assert navigation.width() == full_width
         click(find("nav0"))
-        QTest.qWait(600)
-        assert abs(lens.property("x") - initial_x) < 1
         nav = find("nav0")
+        assert nav.property("current") and not find("nav1").property("current")
         surface = nav.property("background")
-        assert surface.size() == lens.size()
-        assert surface.property("radius") == lens.property("radius") == lens.height() / 2
+        assert surface.size() == nav.size()
+        assert 0 < surface.property("radius") <= 8
         assert QQmlProperty.read(surface, "border.width") == 0
         QTest.keyClick(window, Qt.Key_Tab)
-        assert find("nav1").hasActiveFocus()
+        assert find("nav2").hasActiveFocus()
         QTest.keyClick(window, Qt.Key_Backtab)
         assert nav.hasActiveFocus()
         assert QQmlProperty.read(surface, "border.width") == 1
         click(find("nav1"))
         click(nav)
         assert QQmlProperty.read(surface, "border.width") == 0
-        passed("Mouse navigation uses one pill; keyboard focus follows the same outline")
+        passed("Sidebar selection and keyboard focus follow a single rounded outline")
         window.setProperty("reducedTransparency", True)
         capture("11-reduced-transparency")
         assert window.property("reducedTransparency")
-        passed("Animated navigation selection and reduced transparency")
+        passed("Collapsible sidebar and reduced transparency")
+
+        picker = find("sitePicker")
+        model_heading = find("modelHeading")
+        assert picker.isVisible() and model_heading.isVisible()
+        assert picker.parentItem() == model_heading.parentItem()
+        gap = model_heading.y() - (picker.y() + picker.height())
+        # Allow two layout spacings, the 1 px separator and pixel rounding.
+        assert 0 <= gap <= 2 * picker.parentItem().property("spacing") + 2, f"Unexpected gap: {gap}px"
+        passed("Model review follows the site dropdown without extra space")
 
         seven = find("recent7Days")
         thirty = find("recent30Days")
@@ -139,7 +149,6 @@ def run_checks(app, window, backend, sources, source_filter, artifacts, warnings
         assert not date.property("opened") and date.property("value") != old_value
         passed("Calendar arrow, outside dismissal, month navigation and date selection")
 
-        picker = find("sitePicker")
         # Scroll configuration down on compact displays if necessary.
         click(picker)
         assert picker.property("opened")

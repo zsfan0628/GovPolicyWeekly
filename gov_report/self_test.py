@@ -157,13 +157,16 @@ def check_glass_workspace(application) -> None:
         manage_filter = SourceFilter(sources)
         map_filter = SourceFilter(sources)
         log_filter = SourceFilter(controller.logs, ("logTime", "level", "message"), dynamic=True)
+        from .review import ReviewSession
+        review = ReviewSession(controller)
+        report_filter = SourceFilter(controller.reports, ("reportName", "reportSearch"), dynamic=True)
         engine = QQmlApplicationEngine()
         engine.addImageProvider("icons", Icons())
         warnings = []
         engine.warnings.connect(lambda items: warnings.extend(item.toString() for item in items))
         for name, value in {"workspaceFonts": fonts, "preview": controller, "sources": sources, "sourceFilter": source_filter,
                             "manageFilter": manage_filter, "mapFilter": map_filter,
-                            "logModel": log_filter, "reportModel": controller.reports}.items():
+                            "logModel": log_filter, "reportModel": report_filter, "reportReview": review}.items():
             engine.rootContext().setContextProperty(name, value)
         try:
             engine.load(QUrl.fromLocalFile(str(UI / "Main.qml")))
@@ -176,7 +179,8 @@ def check_glass_workspace(application) -> None:
             assert window.findChild(QObject, "startButton").property("text") == "开始生成"
             assert window.findChild(QObject, "apiKey").property("keyHidden")
             assert window.findChild(QObject, "startDate").property("value")
-            for name, role, sample in (("introTitle", "serif", "政策周报"),
+            for name, role, sample in (("introTitle", "sans", "政策周报"),
+                                       ("brandTitle", "sans", "政策周报"),
                                        ("calendarDayCount", "serif", "730"),
                                        ("startButton", "sans", "开始生成 30 PDF")):
                 item = window.findChild(QObject, name)

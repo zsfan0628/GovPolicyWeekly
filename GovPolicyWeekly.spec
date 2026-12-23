@@ -20,6 +20,7 @@ for package in [
     "docx",
     "lxml",
     "openpyxl",
+    "pypdf",
     "playwright",
     "reportlab",
     "requests",

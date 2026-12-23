@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from gov_report.crawler import GovCrawler, dedupe_records, mark_same_text_sources
-from gov_report.date_utils import resolve_date_range
+from gov_report.date_utils import parse_cn_date, resolve_date_range
 from gov_report.parser import LinkItem, extract_article
 from gov_report.task_state import TaskState
 from scripts.check_review_sample import compare
@@ -134,6 +134,67 @@ class RetrievalQualityTests(unittest.TestCase):
         review = compare([r], [{'url':other['url'], 'decision':'include'}, {'url':r['url'], 'decision':'exclude'}])
         self.assertEqual(review['missed'], [other['url']])
         self.assertEqual(review['unexpected'], [r['url']])
+
+    def test_boundary_recovers_formal_notices_on_either_side_without_model(self):
+        title = "关于张某同志任职的通知"
+        for day in ("2026-10-18", "2026-10-19", "2026-10-24", "2026-10-25"):
+            with self.subTest(day=day):
+                w, task = self.worker(day)
+                item = LinkItem(title, self.url, publish_date=parse_cn_date(day), date_reliable=True)
+                signing = f"成文日期：{day}；" if day < "2026-10-20" else ""
+                detail = f'<article><h1>{title}</h1><p>{signing}发布日期：2026-10-21</p>经研究决定，任命张某为主任。</article>'
+                w.client.fetch_text.return_value = (detail, self.url)
+                rec, _ = w.process_candidate(self.source, item, self.start, self.end)
+                self.assertEqual((rec["publish_date"], rec["list_date"], rec["date_conflict"]),
+                                 ("2026-10-21", day, True))
+                checks = task.summary()["sources"][0]["boundary_date_checks"]
+                self.assertEqual([(r["url"], r["included_date"]) for r in checks], [(self.url, "2026-10-21")])
+                w.process_candidate(self.source, item, self.start, self.end)
+                w.client.fetch_text.assert_called_once_with(self.url)
+
+    def test_boundary_does_not_expand_report_or_fetch_distant_or_unrelated_items(self):
+        for i, (title, day, expected_fetch) in enumerate([
+            ("职务任免通知", "2026-10-17", False), ("职务任免通知", "2026-10-26", False),
+            ("领导到园区调研", "2026-10-19", False), ("系统运维服务比选公告", "2026-10-24", False),
+            ("关于印发危险化学品管理办法的通知", "2026-10-19", True),
+        ]):
+            w, task = self.worker(str(i))
+            item = LinkItem(title, self.url, publish_date=parse_cn_date(day), date_reliable=True)
+            w.client.fetch_text.return_value = (f"<article><h1>{title}</h1>发布日期：{day} 现予公布。</article>", self.url)
+            rec, _ = w.process_candidate(self.source, item, self.start, self.end)
+            self.assertIsNone(rec)
+            self.assertEqual(w.client.fetch_text.called, expected_fetch)
+            self.assertEqual(task.get("candidate","fixture",self.url)["status"], "out_of_range")
+
+    def test_boundary_conflicting_page_evidence_is_not_a_recovery(self):
+        w, task = self.worker()
+        item = LinkItem("关于职务任免的通知", self.url, publish_date=parse_cn_date("2026-10-19"), date_reliable=True)
+        w.client.fetch_text.return_value = (f'<meta name="PubDate" content="2026-10-17"><article><h1>{item.title}</h1>'
+                                            '发布日期：2026-10-21 经研究决定，任命张某。</article>', self.url)
+        rec, _ = w.process_candidate(self.source, item, self.start, self.end)
+        self.assertIsNone(rec)
+        self.assertEqual(task.get("candidate","fixture",self.url)["failure_kind"], "date_conflict")
+
+    def test_pagination_reaches_formal_notice_on_fourth_near_boundary_page(self):
+        w, _ = self.worker()
+        source = dict(self.source, crawl_scope={**self.source["crawl_scope"], "date_stop": True})
+        pages = {}
+        for n, day in enumerate((21, 19, 19, 18, 17, 16, 15), 1):
+            listing = self.list_url if n == 1 else self.list_url + str(n)
+            html = ""
+            for i in range(2):
+                title = "关于张某同志任职的通知"
+                url = self.base + f"art/2026/10/{day}/art_{n}_{i}.html"
+                date = "2026-10-22" if n == 4 else f"2026-10-{day}"
+                html += f'<li><a href="{url}">{title}</a><span>2026-10-{day}</span></li>'
+                pages[url] = f"<article><h1>{title}</h1><p>发布日期：{date}</p>经研究决定，任命张某。</article>"
+            pages[listing] = html + f'<a rel="next" href="{self.list_url}{n+1}">下一页</a>'
+        w.client.fetch_text.side_effect = lambda url: (pages[url], url)
+        records = w.crawl_source(source, self.start, self.end)
+        self.assertTrue(any(r["publish_date"] == "2026-10-22" for r in records))
+        requested = {c.args[0] for c in w.client.fetch_text.call_args_list}
+        self.assertIn(self.list_url+"6", requested)
+        self.assertNotIn(self.list_url+"7", requested)
 
     def test_fresh_check_opens_candidate_despite_old_list_date(self):
         w, task = self.worker()

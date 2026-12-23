@@ -15,7 +15,7 @@ AbstractButton {
         Rectangle {
             x: 0; anchors.verticalCenter: parent.verticalCenter
             width: 16; height: 16; radius: 4
-            color: control.checked || control.partial ? Pearl.accent : Pearl.soft
+            color: control.checked || control.partial ? Pearl.accent : Pearl.surface
             border.width: 1
             border.color: control.visualFocus ? Pearl.active : control.checked || control.partial ? Pearl.accent : Pearl.muted
             Icon {

@@ -162,6 +162,67 @@ class PdfReportTests(unittest.TestCase):
             self.assertGreaterEqual(urls.count(issue['url']), 2)
         self.assertIn('访问失败页面34', reader.pages[-1].extract_text())
 
+    def test_core_industry_and_general_gov_policies_split_into_separate_sections(self):
+        records = [
+            self.record(title='关于化工园区扩区调区的公示', policy_tier='强行业相关', related_directions='化工/危化品',
+                        summary='同意扩区调区；支持园区升级。', change_points='支持园区升级。'),
+            self.record(title='关于印发一老一小服务体系建设实施方案的通知', url='https://example.gov.cn/general',
+                        policy_tier='泛政务参考', industry_relevance='未单独确认', related_directions=''),
+            self.record(title='关于张某同志任职的通知', url='https://example.gov.cn/hr', category='人事任免'),
+        ]
+        groups = grouped_records(records)
+        self.assertEqual([(g[0], len(g[2])) for g in groups], [('A', 1), ('C', 1), ('B', 1)])
+        reader = self.export(records)
+        full_text = '\n'.join(p.extract_text() for p in reader.pages)
+        self.assertIn('政策文件（强行业相关）', full_text)
+        self.assertIn('政策文件（泛政务参考）', full_text)
+        self.assertIn('A01', full_text)
+        self.assertIn('C01', full_text)
+        self.assertIn('B01', full_text)
+        # Duplicate change_points sentence already in summary should not repeat under 变动 / 调整提示
+        self.assertEqual(full_text.count('支持园区升级。'), 1)
+
+    def test_dual_themes_and_index_agency_shortening_preserve_full_detail_agency(self):
+        from gov_report.pdf_report import index_tag_label, short_source_name
+        self.assertEqual(short_source_name('中华人民共和国工业和信息化部'), '工业和信息化部')
+        self.assertEqual(short_source_name('江苏省发展和改革委员会'), '江苏省发展改革委')
+        self.assertEqual(
+            index_tag_label({'personnel_stage': '任免文件，以原文决定为准', 'official_document_type': '通知'}, 'B'),
+            '任免通知',
+        )
+        self.assertEqual(
+            index_tag_label({'personnel_stage': '拟任／公示，不等于已任命', 'official_document_type': '公示'}, 'B'),
+            '任前公示',
+        )
+        self.assertEqual(
+            index_tag_label({'policy_subtype': 'none', 'official_document_type': ''}, 'C'),
+            '综合政务',
+        )
+        records = [
+            self.record(
+                source_name='中华人民共和国工业和信息化部',
+                policy_tier='强行业相关',
+                related_directions='工信/技改',
+            ),
+            self.record(
+                title='关于综合政务事项的通知',
+                source_name='江苏省发展和改革委员会',
+                url='https://example.gov.cn/gen2',
+                policy_tier='泛政务参考',
+                industry_relevance='未单独确认',
+                related_directions='',
+            ),
+        ]
+        for theme in ('navy', 'pearl'):
+            pdf_path = export_pdf_direct(records, self.root / f'report-{theme}.pdf', self.start, self.end, {}, theme=theme)
+            reader = PdfReader(pdf_path)
+            first_page = reader.pages[0].extract_text()
+            full_text = '\n'.join(p.extract_text() for p in reader.pages)
+            self.assertIn('工业和信息化部', first_page)
+            self.assertIn('江苏省发展改革委', first_page)
+            self.assertIn('中华人民共和国工业和信息化部', full_text)
+            self.assertIn('江苏省发展和改革委员会', full_text)
+
 
 if __name__ == '__main__':
     unittest.main()

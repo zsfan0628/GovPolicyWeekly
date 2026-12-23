@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from collections import Counter
+from contextlib import contextmanager
 from html import escape
 from pathlib import Path
+from zipfile import is_zipfile
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -74,34 +79,167 @@ REPORT_COLUMNS = [
     "document_action",
     "llm_confidence",
     "llm_reason",
-    "personnel_stage", "industry_relevance", "date_source", "date_review_quote", "date_review_model", "date_conflict", "date_uncertain", "attachment_note",
+    "focus", "focus_reason", "document_number", "personnel_facts",
+    "effective", "effective_quote", "deadline", "deadline_quote",
+    "personnel_stage", "industry_relevance", "policy_tier", "date_source", "date_review_quote", "date_review_model", "date_conflict", "date_uncertain", "attachment_note",
 ]
 
 
-def export_all(records: list[dict], output_dir: str | Path, start, end, keywords: dict[str, list[str]], report_context: dict | None = None) -> dict[str, str]:
-    records = [sanitize_record(r) for r in records]
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+_COLLECTION_FILES = (
+    "historical_date_hints.json", "column_review.json", "attachment_candidates.json",
+    "coverage_summary.json", "rejected_candidates.json", "crawl_log.txt", "runtime_summary.json",
+)
+_DOWNLOADS = "attachment_downloads.json"
+# Already ignored by the desktop's recursive PDF scanner, including after an interrupted run.
+_STAGE_PREFIX = ".review-publish-"
+
+
+def _report_names(start, end):
     basename = f"农药化工企业政策与人事任免周报_{start:%Y-%m-%d}_至_{end:%Y-%m-%d}"
+    return {"json": "data.json", "xlsx": "data.xlsx", "docx": basename + ".docx", "pdf": basename + ".pdf"}
 
-    json_path = output_dir / "data.json"
-    json_path.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    xlsx_path = output_dir / "data.xlsx"
-    export_excel(records, xlsx_path)
+def _publication_names(start, end, collection):
+    reports = _report_names(start, end)
+    sidecars = (*_COLLECTION_FILES, _DOWNLOADS) if collection else ()
+    return [reports["json"], reports["xlsx"], reports["docx"], *sidecars, reports["pdf"]]
 
-    docx_path = output_dir / f"{basename}.docx"
-    export_docx(records, docx_path, start, end, keywords)
 
-    pdf_path = output_dir / f"{basename}.pdf"
-    export_pdf_direct(records, pdf_path, start, end, keywords, report_context)
+def _validate_pdf(path):
+    with path.open("rb") as stream:
+        header = stream.read(5)
+        stream.seek(max(0, path.stat().st_size - 1024))
+        if header != b"%PDF-" or not stream.read().rstrip().endswith(b"%%EOF"):
+            raise ValueError("周报 PDF 未完整生成")
 
-    return {
-        "json": str(json_path),
-        "xlsx": str(xlsx_path),
-        "docx": str(docx_path),
-        "pdf": str(pdf_path) if pdf_path else "",
-    }
+
+def _replace(source, target):
+    # Windows viewers and indexing services can hold a short-lived sharing lock.
+    for delay in (0.05, 0.15, None):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
+def _restore_publication(folder, work, names, absent):
+    # Restore the PDF only when all its companion files are back in place.
+    for name in names:
+        backup = work / "old" / name
+        staged = work / "new" / name
+        target = folder / name
+        if backup.is_file():
+            _replace(backup, target)
+        elif name in absent and not staged.exists() and target.is_file():
+            _replace(target, staged)
+
+
+def recover_publication(folder, start, end):
+    """Recover an interrupted commit under the caller's task lock, before reading prior logs."""
+    folder = Path(folder)
+    allowed = [_publication_names(start, end, flag) for flag in (False, True)]
+    for work in folder.glob(_STAGE_PREFIX + "*"):
+        journal = work / "pending.json"
+        if work.is_symlink() or journal.is_symlink() or not journal.is_file():
+            continue
+        state = json.loads(journal.read_text(encoding="utf-8"))
+        names = state.get("names") if isinstance(state, dict) else None
+        if (names not in allowed or not isinstance(state.get("absent"), list)
+                or not all(name in names for name in state["absent"])
+                or any((work / part).is_symlink() for part in ("new", "old"))):
+            raise ValueError(f"未完成的周报发布记录异常，请检查：{work}")
+        # The last rename publishes the new PDF. A kill after it is a completed commit.
+        if (work / "new" / names[-1]).is_file():
+            _restore_publication(folder, work, names, state["absent"])
+        elif (work / "old" / names[-1]).is_file():
+            # Do not discard a previous PDF if the staged file disappeared externally.
+            _validate_pdf(folder / names[-1])
+        journal.unlink()
+        # This workspace predates this process. Never recursively delete its contents.
+        for part in ("new", "old"):
+            for name in names:
+                (work / part / name).unlink(missing_ok=True)
+        for directory in (work / "new", work / "old", work):
+            try:
+                directory.rmdir()
+            except OSError:
+                pass
+
+
+@contextmanager
+def report_publication(folder, start, end, *, collection=False, downloads=False):
+    """Stage one edition on the destination volume; never swap or clear the task directory."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    names = _publication_names(start, end, collection)
+    pdf = names[-1]
+    work = Path(tempfile.mkdtemp(prefix=_STAGE_PREFIX, dir=folder))
+    stage, backup = work / "new", work / "old"
+    keep_backup = False
+    try:
+        stage.mkdir()
+        backup.mkdir()
+        yield stage
+        absent = []
+        for name in names:
+            source, target = stage / name, folder / name
+            if name != _DOWNLOADS or downloads:
+                if source.is_symlink() or not source.is_file() or not source.stat().st_size:
+                    raise ValueError(f"周报产物未生成：{name}")
+                if source.suffix in {".docx", ".xlsx"} and not is_zipfile(source):
+                    raise ValueError(f"周报产物不完整：{name}")
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise ValueError(f"周报目标不是普通文件：{target}")
+            if not target.exists():
+                absent.append(name)
+        _validate_pdf(stage / pdf)
+
+        journal = work / "pending.json"
+        draft = work / "pending.tmp"
+        draft.write_text(json.dumps(dict(names=names, absent=absent)), encoding="utf-8")
+        _replace(draft, journal)
+        try:
+            # Take the old PDF out of the archive first. Preflight all existing
+            # destinations by moving them to backup before installing any new file.
+            for name in reversed(names):
+                if name not in absent:
+                    _replace(folder / name, backup / name)
+            for name in names:
+                if name != _DOWNLOADS or downloads:
+                    _replace(stage / name, folder / name)
+        except BaseException:
+            keep_backup = True
+            try:
+                _restore_publication(folder, work, names, absent)
+            except OSError as error:
+                raise OSError(f"恢复上期报告受阻，请关闭占用文件后重试。备份保留在：{work}") from error
+            keep_backup = False
+            raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def render_report_files(records, stage, start, end, keywords, report_context=None):
+    """Render into an unpublished staging area shared with any collection sidecars."""
+    names = _report_names(start, end)
+    records = [sanitize_record(r) for r in records]
+    (stage / names["json"]).write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
+    export_excel(records, stage / names["xlsx"])
+    export_docx(records, stage / names["docx"], start, end, keywords)
+    export_pdf_direct(records, stage / names["pdf"], start, end, keywords, report_context)
+    return names
+
+
+def export_all(records: list[dict], output_dir: str | Path, start, end, keywords: dict[str, list[str]], report_context: dict | None = None) -> dict[str, str]:
+    output_dir = Path(output_dir)
+    recover_publication(output_dir, start, end)
+    with report_publication(output_dir, start, end) as stage:
+        names = render_report_files(records, stage, start, end, keywords, report_context)
+    return {key: str(output_dir / name) for key, name in names.items()}
 
 
 def export_excel(records: list[dict], path: str | Path) -> None:
@@ -125,7 +263,10 @@ def export_excel(records: list[dict], path: str | Path) -> None:
     for r in records:
         row = []
         for key in REPORT_COLUMNS:
-            row.append(r.get(key, ""))
+            if key == "personnel_facts":
+                row.append("\n".join(fact["quote"] for fact in r.get(key, []) if isinstance(fact, dict) and fact.get("quote")))
+            else:
+                row.append(r.get(key, ""))
         row.append(
             "; ".join(
                 f"{a.get('name','附件')} {a.get('url','')} {a.get('local_path','')}"
@@ -217,13 +358,21 @@ def set_paragraph_font(p, font_name: str = "宋体") -> None:
 
 
 def add_overview(doc: Document, records: list[dict]) -> None:
+    from .pdf_report import is_general_policy
     by_category = Counter()
     by_direction = Counter()
     by_dept = Counter()
+    core_policy_count = 0
+    general_policy_count = 0
     for r in records:
-        for c in str(r.get("category", "")).split("、"):
-            if c:
-                by_category[c] += 1
+        cats = [c for c in str(r.get("category", "")).split("、") if c]
+        for c in cats:
+            by_category[c] += 1
+        if "人事任免" not in cats:
+            if is_general_policy(r):
+                general_policy_count += 1
+            else:
+                core_policy_count += 1
         for d in str(r.get("related_directions", "")).split("、"):
             if d:
                 by_direction[d] += 1
@@ -232,8 +381,9 @@ def add_overview(doc: Document, records: list[dict]) -> None:
 
     rows = [
         ("命中总数", len(records)),
+        ("政策文件（强行业相关）", core_policy_count),
+        ("政策文件（泛政务参考）", general_policy_count),
         ("人事任免", by_category.get("人事任免", 0)),
-        ("政策文件", by_category.get("政策文件", 0)),
         ("涉及农药/农资", by_direction.get("农药/农资", 0)),
         ("涉及化工/危化品", by_direction.get("化工/危化品", 0)),
         ("涉及生态环境/排污", by_direction.get("生态环境/排污", 0)),
@@ -469,10 +619,10 @@ def convert_docx_to_pdf(docx_path: str | Path, out_dir: str | Path) -> Path | No
     return pdf_path if pdf_path.exists() else None
 
 
-def export_pdf_direct(records: list[dict], path: str | Path, start, end, keywords: dict[str, list[str]], report_context: dict | None = None) -> Path:
+def export_pdf_direct(records: list[dict], path: str | Path, start, end, keywords: dict[str, list[str]], report_context: dict | None = None, theme: str | None = None) -> Path:
     """Generate the same embedded-font PDF on every supported desktop platform."""
     from .pdf_report import export_report
-    return export_report([sanitize_record(r) for r in records], path, start, end, report_context)
+    return export_report([sanitize_record(r) for r in records], path, start, end, report_context, theme=theme)
 
 
 def _pdf_overview_rows(records: list[dict]) -> list[tuple[str, int]]:

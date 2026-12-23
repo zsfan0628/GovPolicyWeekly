@@ -12,7 +12,7 @@ on:
       version:
         description: Release version (without the v prefix)
         required: true
-        default: '1.5.2'
+        default: '1.6.0'
       publish:
         description: Publish checked installer and portable downloads
         type: boolean
@@ -49,7 +49,7 @@ jobs:
         shell: pwsh
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.5.2' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.6.0' }}
           PYTHONUTF8: '1'
         run: |
           $version = $env:REQUESTED_VERSION
@@ -60,6 +60,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed' }
           python desktop_app.py --smoke-test --artifacts release-check/desktop-integration
           if ($LASTEXITCODE -ne 0) { throw 'Real desktop integration checks failed' }
+          python -m scripts.test_workbench
+          if ($LASTEXITCODE -ne 0) { throw 'Workbench integration checks failed' }
+          python -m scripts.test_workbench_interactions
+          if ($LASTEXITCODE -ne 0) { throw 'Workbench interaction checks failed' }
           python -m scripts.test_site_map
           if ($LASTEXITCODE -ne 0) { throw 'Site map interaction checks failed' }
           python -m scripts.preview_map_intro

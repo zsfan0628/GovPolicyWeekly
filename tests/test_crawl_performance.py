@@ -291,6 +291,7 @@ class CrawlFlowTests(unittest.TestCase):
             crawler.download_record_attachments([record])
             crawler.client.download.assert_called_once()
             self.assertEqual(record["attachments"][0]["local_path"], "download.pdf")
+            self.assertFalse(any("附件下载失败" in line for line in crawler.logs))
             self.assertTrue((Path(folder) / "attachment_downloads.json").is_file())
 
     def test_failed_attachment_does_not_abort_the_post_pdf_stage(self):
@@ -302,6 +303,7 @@ class CrawlFlowTests(unittest.TestCase):
                         "attachments": [{"name": "附件", "url": "https://example.gov.cn/a.pdf"}]}]
             crawler.download_record_attachments(records)
             self.assertEqual(crawler.metrics.snapshot()["attachment"]["errors"], 1)
+            self.assertTrue(any("附件下载失败" in line for line in crawler.logs))
             self.assertEqual(records[0]["attachments"][0]["local_path"], "")
 
     def test_one_site_failure_does_not_abort_other_sites(self):

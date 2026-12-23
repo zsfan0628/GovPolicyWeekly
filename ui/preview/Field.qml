@@ -7,7 +7,7 @@ TextField {
     implicitHeight: 38
     leftPadding: 12; rightPadding: 12
     color: Pearl.ink
-    placeholderTextColor: Pearl.frame
+    placeholderTextColor: "#777b7e"
     selectionColor: Pearl.line
     selectedTextColor: Pearl.ink
     font.pixelSize: 13

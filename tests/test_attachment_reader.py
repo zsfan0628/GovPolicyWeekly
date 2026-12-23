@@ -4,7 +4,7 @@ import unittest
 from io import BytesIO
 from unittest.mock import Mock, call, patch
 from urllib.parse import urlunsplit
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
@@ -42,7 +42,11 @@ def package(parts):
     stream = BytesIO()
     with ZipFile(stream, "w", ZIP_DEFLATED) as archive:
         for path, content in parts.items():
-            archive.writestr(path, content)
+            # Windows normalizes backslashes in ZipInfo.__init__. Preserve the
+            # original member name so every platform reads the same fixture.
+            entry = ZipInfo()
+            entry.filename = path
+            archive.writestr(entry, content, compress_type=ZIP_DEFLATED)
     return stream.getvalue()
 
 
@@ -397,6 +401,8 @@ class AttachmentReaderTests(unittest.TestCase):
                 self.preview(data, "文件.pdf")
 
     def test_rejects_unsafe_packages_before_parsing(self):
+        with ZipFile(BytesIO(package({"xl\\bad": "unsafe"}))) as archive:
+            self.assertEqual(archive.infolist()[0].orig_filename, "xl\\bad")
         for parts in (
             {"../outside": "unsafe"}, {"/unsafe": "text"}, {"xl\\bad": "unsafe"},
             {"xl/file": "text", "XL/FILE": "duplicate"}, {"large": "x" * 500_000},
